@@ -8,12 +8,18 @@
 
 cmake_minimum_required(VERSION 3.28)
 
+# Renode on macOS runs natively on arm64 (1.17+) and on x86_64 (older releases), ship a universal library.
+# Must be set before project() to apply to every target.
+if(NOT DEFINED CMAKE_OSX_ARCHITECTURES)
+  set(CMAKE_OSX_ARCHITECTURES "arm64;x86_64" CACHE STRING "macOS architectures to build for")
+endif()
+
 project (piosim C CXX)
+
+option(PIOSIM_BUILD_TESTS "Build piosim tests" ON)
 
 set(CMAKE_CXX_STANDARD 23)
 set(CMAKE_CXX_STANDARD_REQUIRED)
-
-set(CMAKE_OSX_ARCHITECTURES "x86_64")
 
 if(CMAKE_HOST_WIN32)
   set(CMAKE_WINDOWS_EXPORT_ALL_SYMBOLS ON)
@@ -33,3 +39,8 @@ endif ()
 set(CMAKE_EXPORT_COMPILE_COMMANDS ON)
 
 add_subdirectory(source)
+
+if (PIOSIM_BUILD_TESTS)
+  enable_testing()
+  add_subdirectory(tests)
+endif()

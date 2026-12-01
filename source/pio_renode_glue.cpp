@@ -84,26 +84,36 @@ extern "C"
 
 void renode_log(LogLevel level, std::string_view message)
 {
-  log_as_cpu(static_cast<int>(level), message.data());
+  if (log_as_cpu != nullptr)
+  {
+    log_as_cpu(static_cast<int>(level), message.data());
+  }
 }
 
+// Callbacks are attached by Renode when the PIO CPU is created; until then pin accesses are no-ops
 void renode_gpio_set_pindir_bitset(uint32_t bitset, uint32_t bitmap)
 {
-  gpio_set_pindir_bitset(bitset, bitmap);
+  if (gpio_set_pindir_bitset != nullptr)
+  {
+    gpio_set_pindir_bitset(bitset, bitmap);
+  }
 }
 
 void renode_gpio_set_pin_bitset(uint32_t bitset, uint32_t bitmap)
 {
-  gpio_set_pin_bitset(bitset, bitmap);
+  if (gpio_set_pin_bitset != nullptr)
+  {
+    gpio_set_pin_bitset(bitset, bitmap);
+  }
 }
 
 bool renode_gpio_get_pin_state(uint32_t pin)
 {
-  return gpio_get_pin_state(pin) == 1;
+  return gpio_get_pin_state != nullptr && gpio_get_pin_state(pin) == 1;
 }
 
 uint32_t renode_gpio_get_pin_bitmap()
 {
-  return gpio_get_pin_bitmap();
+  return gpio_get_pin_bitmap != nullptr ? gpio_get_pin_bitmap() : 0;
 }
 

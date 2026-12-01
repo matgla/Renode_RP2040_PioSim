@@ -12,46 +12,64 @@
 #include <format>
 #include <functional>
 #include <span>
+#include <stdexcept>
 
 namespace piosim
 {
 
+std::unique_ptr<PioSimulator> &PioSimulator::slot(int id)
+{
+  if (id < 0 || static_cast<std::size_t>(id) >= self_.size())
+  {
+    throw std::out_of_range(std::format("PIO id {} out of range", id));
+  }
+  return self_[static_cast<std::size_t>(id)];
+}
+
+// Every entry point tolerates a closed or never opened instance: Renode may access or dispose a PIO block of a new
+// machine after the previous machine with the same id was already closed.
 PioSimulator &PioSimulator::get(int id)
 {
-  if (!self_.contains(id))
+  auto &instance = slot(id);
+  if (instance == nullptr)
   {
     init(id);
   }
-  return *self_.at(id);
+  return *instance;
 }
 
 void PioSimulator::init(int id)
 {
-  self_[id] = std::unique_ptr<PioSimulator>(new PioSimulator());
+  slot(id) = std::unique_ptr<PioSimulator>(new PioSimulator());
 }
 
 void PioSimulator::reset(int id)
 {
-  if (self_[id] != nullptr)
+  if (slot(id) != nullptr)
   {
-    self_[id].reset();
     init(id);
   }
 }
 
 void PioSimulator::close(int id)
 {
-  if (!self_.contains(id))
+  auto &instance = slot(id);
+  if (instance == nullptr)
   {
     return;
   }
 
-  for (auto &sm : self_.at(id)->sm_)
+  for (auto &sm : instance->sm_)
   {
     sm.enable(false);
   }
 
-  self_[id].reset();
+  instance.reset();
+}
+
+bool PioSimulator::is_open(int id)
+{
+  return slot(id) != nullptr;
 }
 
 PioSimulator::PioSimulator()
@@ -291,6 +309,6 @@ uint32_t PioSimulator::read_flevel() const
   return r;
 }
 
-std::map<int, std::unique_ptr<PioSimulator>> PioSimulator::self_ = {};
+std::array<std::unique_ptr<PioSimulator>, PioSimulator::max_instances> PioSimulator::self_ = {};
 
 } // namespace piosim
