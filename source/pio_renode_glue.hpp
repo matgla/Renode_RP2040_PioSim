@@ -13,6 +13,7 @@
 extern "C"
 {
   void pio_initialize_ex(int id);
+  void pio_deinitialize_ex(int id);
   uint32_t pio_execute_ex(int id, uint32_t number_of_instructions);
   uint32_t pio_read_memory_ex(int id, uint32_t address);
   void pio_write_memory_ex(int id, uint32_t address, uint32_t value);

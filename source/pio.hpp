@@ -24,6 +24,10 @@ public:
   static void init(int id);
   static void close(int id);
   static void reset(int id);
+  static bool is_open(int id);
+
+  // RP2040 has 2 PIO blocks, RP2350 has 3
+  static constexpr std::size_t max_instances = 4;
 
   void write_memory(uint32_t address, uint32_t value);
   uint32_t read_memory(uint32_t address) const;
@@ -60,9 +64,13 @@ private:
 
   std::array<PioStatemachine, 4> sm_;
 
+  static std::unique_ptr<PioSimulator> &slot(int id);
+
   // program is read-only for statemachine, no need to synchronize thread
   //
-  static std::map<int, std::unique_ptr<PioSimulator>> self_;
+  // Fixed slots instead of a map: PIO blocks run on different Renode threads, so looking up one id must never race with
+  // creating another (a map insertion rebalances the tree under a concurrent lookup).
+  static std::array<std::unique_ptr<PioSimulator>, max_instances> self_;
 };
 
 } // namespace piosim
