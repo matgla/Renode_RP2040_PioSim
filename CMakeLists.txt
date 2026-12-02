@@ -8,10 +8,12 @@
 
 cmake_minimum_required(VERSION 3.28)
 
-# Renode on macOS runs natively on arm64 (1.17+) and on x86_64 (older releases), ship a universal library.
+# Renode reads the exported symbols with ELFSharp's MachOReader.TryLoad, which rejects
+# universal (fat) binaries, so the library must be a single-architecture Mach-O.
+# Renode 1.17+ is released for macOS on arm64 only.
 # Must be set before project() to apply to every target.
 if(NOT DEFINED CMAKE_OSX_ARCHITECTURES)
-  set(CMAKE_OSX_ARCHITECTURES "arm64;x86_64" CACHE STRING "macOS architectures to build for")
+  set(CMAKE_OSX_ARCHITECTURES "arm64" CACHE STRING "macOS architecture to build for (one only)")
 endif()
 
 project (piosim C CXX)
