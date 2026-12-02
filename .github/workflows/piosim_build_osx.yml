@@ -19,8 +19,9 @@ jobs:
           cmake .. -DCMAKE_BUILD_TYPE=Release
           cmake --build .
           ctest --output-on-failure
-          # Renode runs natively on arm64 (1.17+) and x86_64 (older releases)
-          lipo source/libpiosim.dylib -verify_arch arm64 x86_64
+          # Renode can't load universal (fat) libraries, it needs a thin arm64 Mach-O
+          test "$(lipo -archs source/libpiosim.dylib)" = "arm64"
+          lipo -info source/libpiosim.dylib | grep -q "^Non-fat file"
       - uses: actions/upload-artifact@v4
         with: 
           name: piosim-macos
