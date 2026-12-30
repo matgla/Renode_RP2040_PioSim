@@ -366,11 +366,14 @@ uint32_t PioSimulator::execute(uint32_t cycles)
   const uint64_t start = shared_.cycle;
   const uint64_t target = start + cycles;
 
+  executing_ = true;
   run_forced();
   take_input_changes(synchronizer_latency);
 
   while (true)
   {
+    // Inputs matter only when an instruction is executed or a state machine waits for them
+    bool waiting_for_pin = false;
     uint64_t next = std::numeric_limits<uint64_t>::max();
     for (const auto &sm : sm_)
     {
@@ -378,13 +381,17 @@ uint32_t PioSimulator::execute(uint32_t cycles)
       {
         next = std::min(next, sm.due_cycle());
       }
+      waiting_for_pin |= sm.waits_for(Stall::Pin);
     }
 
-    for (auto *queue : {&bypassed_, &synchronized_})
+    if (waiting_for_pin)
     {
-      if (!queue->empty() && queue->front().cycle <= next)
+      for (const auto *queue : {&bypassed_, &synchronized_})
       {
-        next = queue->front().cycle;
+        if (!queue->empty() && queue->front().cycle <= next)
+        {
+          next = queue->front().cycle;
+        }
       }
     }
     if (next >= target)
@@ -393,21 +400,7 @@ uint32_t PioSimulator::execute(uint32_t cycles)
     }
     shared_.cycle = std::max(shared_.cycle, next);
 
-    bool inputs_changed = false;
-    for (auto *queue : {&bypassed_, &synchronized_})
-    {
-      while (!queue->empty() && queue->front().cycle <= shared_.cycle)
-      {
-        const auto &change = queue->front();
-        shared_.inputs = (shared_.inputs & ~change.mask) | (change.levels & change.mask);
-        queue->pop_front();
-        inputs_changed = true;
-      }
-    }
-    if (inputs_changed)
-    {
-      wake_all(Stall::Pin, shared_.cycle);
-    }
+    apply_inputs(shared_.cycle);
 
     begin_cycle();
     for (auto &sm : sm_)
@@ -420,12 +413,43 @@ uint32_t PioSimulator::execute(uint32_t cycles)
     if (finish_cycle())
     {
       ++shared_.cycle;
+      if (shared_.cycle >= target)
+      {
+        report_skipped_pins();
+      }
+      executing_ = false;
       return static_cast<uint32_t>(shared_.cycle - start);
     }
   }
 
+  if (cycles != 0)
+  {
+    apply_inputs(target - 1);
+  }
   shared_.cycle = target;
+  report_skipped_pins();
+  executing_ = false;
   return cycles;
+}
+
+// Input changes that passed the synchronizers up to the given cycle
+void PioSimulator::apply_inputs(uint64_t cycle)
+{
+  bool changed = false;
+  for (auto *queue : {&bypassed_, &synchronized_})
+  {
+    while (!queue->empty() && queue->front().cycle <= cycle)
+    {
+      const auto &change = queue->front();
+      shared_.inputs = (shared_.inputs & ~change.mask) | (change.levels & change.mask);
+      queue->pop_front();
+      changed = true;
+    }
+  }
+  if (changed)
+  {
+    wake_all(Stall::Pin, cycle);
+  }
 }
 
 void PioSimulator::begin_cycle()
@@ -447,16 +471,54 @@ bool PioSimulator::finish_cycle()
   {
     const uint32_t out = (pad_out_ & ~o.level_mask) | (o.level & o.level_mask);
     const uint32_t enable = (pad_enable_ & ~o.enable_mask) | (o.enable & o.enable_mask);
-    if (report_all_writes_ || out != pad_out_ || enable != pad_enable_)
+    const uint32_t levels_changed = out ^ pad_out_;
+    const uint32_t enables_changed = enable ^ pad_enable_;
+    if (enables_changed != 0)
     {
-      pad_out_ = out;
-      pad_enable_ = enable;
-      renode_drive_pins(id_, shared_.cycle, out, enable);
-      // The pads follow in the next cycle, then the synchronizers
-      take_input_changes(1 + synchronizer_latency);
+      // A released pin keeps its last level, so that level has to be known first
+      report_skipped_pins();
+    }
+    pad_out_ = out;
+    pad_enable_ = enable;
+    // The receiver of reports sees only the last level of an unwatched pin, so its edges are followed here
+    const uint32_t driven = levels_changed & unwatched_ & enable & ~enables_changed;
+    if (driven != 0)
+    {
+      rose_ |= driven & out;
+      fell_ |= driven & ~out;
+      add_input_change(out, driven, 1 + synchronizer_latency);
+    }
+    const uint32_t watched = ((levels_changed & ~unwatched_) | enables_changed) & ~unconnected_;
+    if (report_all_writes_ || watched != 0 || (!executing_ && (levels_changed | enables_changed) != 0))
+    {
+      report_pins();
+    }
+    else if ((levels_changed | enables_changed) != 0)
+    {
+      pins_skipped_ = true;
     }
   }
   return o.fifo_moved || (o.irq_set | o.irq_clear) != 0;
+}
+
+void PioSimulator::report_pins()
+{
+  const uint32_t rose = rose_;
+  const uint32_t fell = fell_;
+  rose_ = 0;
+  fell_ = 0;
+  pins_skipped_ = false;
+  renode_drive_pins(id_, shared_.cycle, pad_out_, pad_enable_, rose, fell);
+  // The pads follow in the next cycle, then the synchronizers
+  take_input_changes(1 + synchronizer_latency);
+}
+
+void PioSimulator::report_skipped_pins()
+{
+  if (pins_skipped_)
+  {
+    report_pins();
+  }
 }
 
 void PioSimulator::wake_all(Stall reason, uint64_t cycle)
@@ -483,18 +545,23 @@ void PioSimulator::take_input_changes(uint64_t latency)
   const std::lock_guard lock{new_inputs_mutex_};
   for (const auto &change : new_inputs_)
   {
-    const uint32_t direct = change.mask & sync_bypass_;
-    if (direct != 0)
-    {
-      bypassed_.push_back({shared_.cycle + latency - synchronizer_latency, change.levels, direct});
-    }
-    if ((change.mask & ~sync_bypass_) != 0)
-    {
-      synchronized_.push_back({shared_.cycle + latency, change.levels, change.mask & ~sync_bypass_});
-    }
+    add_input_change(change.levels, change.mask, latency);
   }
   new_inputs_.clear();
   has_new_inputs_.store(false, std::memory_order_relaxed);
+}
+
+void PioSimulator::add_input_change(uint32_t levels, uint32_t mask, uint64_t latency)
+{
+  const uint32_t direct = mask & sync_bypass_;
+  if (direct != 0)
+  {
+    bypassed_.push_back({shared_.cycle + latency - synchronizer_latency, levels, direct});
+  }
+  if ((mask & ~sync_bypass_) != 0)
+  {
+    synchronized_.push_back({shared_.cycle + latency, levels, mask & ~sync_bypass_});
+  }
 }
 
 std::array<std::unique_ptr<PioSimulator>, PioSimulator::max_instances> PioSimulator::self_ = {};

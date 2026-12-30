@@ -67,6 +67,11 @@ public:
     return enabled_ && stall_ == Stall::None;
   }
 
+  bool waits_for(Stall reason) const
+  {
+    return stall_ == reason;
+  }
+
   // Cycle of the next execution. Valid when active
   uint64_t due_cycle() const
   {

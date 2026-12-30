@@ -17,7 +17,7 @@ extern "C"
 {
   void (*log_as_cpu)(int, const char *);
   // Renode loads one copy of the library for all PIO blocks, so the callback has to tell which block it is about
-  void (*drive_pins)(uint32_t, uint64_t, uint32_t, uint32_t);
+  void (*drive_pins)(uint32_t, uint64_t, uint32_t, uint32_t, uint32_t, uint32_t);
 
   void renode_external_attach__ActionInt32String__LogAsCpu(
     void (*callback)(int, const char *))
@@ -25,8 +25,8 @@ extern "C"
     log_as_cpu = callback;
   }
 
-  void renode_external_attach__ActionUInt32UInt64UInt32UInt32__DrivePins(
-    void (*callback)(uint32_t, uint64_t, uint32_t, uint32_t))
+  void renode_external_attach__ActionUInt32UInt64UInt32UInt32UInt32UInt32__DrivePins(
+    void (*callback)(uint32_t, uint64_t, uint32_t, uint32_t, uint32_t, uint32_t))
   {
     drive_pins = callback;
   }
@@ -80,6 +80,11 @@ extern "C"
   {
     piosim::PioSimulator::get(id).report_all_writes(enable != 0);
   }
+
+  void pio_set_unwatched_pins_ex(int id, uint32_t unwatched, uint32_t unconnected)
+  {
+    piosim::PioSimulator::get(id).set_unwatched_pins(unwatched, unconnected);
+  }
 }
 
 void renode_log(LogLevel level, std::string_view message)
@@ -91,10 +96,10 @@ void renode_log(LogLevel level, std::string_view message)
 }
 
 // The callback is attached by Renode when the PIO CPU is created; until then pin changes go nowhere
-void renode_drive_pins(uint32_t id, uint64_t cycle, uint32_t levels, uint32_t enables)
+void renode_drive_pins(uint32_t id, uint64_t cycle, uint32_t levels, uint32_t enables, uint32_t rose, uint32_t fell)
 {
   if (drive_pins != nullptr)
   {
-    drive_pins(id, cycle, levels, enables);
+    drive_pins(id, cycle, levels, enables, rose, fell);
   }
 }

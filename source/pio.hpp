@@ -22,7 +22,8 @@ namespace piosim
 {
 
 // The block is simulated from event to event: cycles in which no state machine executes anything are skipped.
-// Every pin change is reported with the number of the cycle in which it happens.
+// Every pin change is reported with the number of the cycle in which it happens, except for pins that nobody watches:
+// their last level is reported when execute returns or together with a change of another pin.
 class PioSimulator
 {
 public:
@@ -59,6 +60,15 @@ public:
     report_all_writes_ = enable;
   }
 
+  // unwatched: pins driven by this block when enabled, nobody reacts to their edges
+  // unconnected: pins that belong to another peripheral, this block does not drive them
+  // All pins are watched by default
+  void set_unwatched_pins(uint32_t unwatched, uint32_t unconnected)
+  {
+    unwatched_ = unwatched;
+    unconnected_ = unconnected;
+  }
+
 private:
   struct InputChange
   {
@@ -78,7 +88,11 @@ private:
 
   void begin_cycle();
   bool finish_cycle();
+  void report_pins();
+  void report_skipped_pins();
+  void apply_inputs(uint64_t cycle);
   void take_input_changes(uint64_t latency);
+  void add_input_change(uint32_t levels, uint32_t mask, uint64_t latency);
   void wake_all(Stall reason, uint64_t cycle);
 
   const uint32_t id_;
@@ -93,6 +107,13 @@ private:
   std::array<int32_t, 4> forced_ = {-1, -1, -1, -1};
   bool any_forced_ = false;
   bool report_all_writes_ = false;
+
+  uint32_t unwatched_ = 0;
+  uint32_t unconnected_ = 0;
+  uint32_t rose_ = 0;
+  uint32_t fell_ = 0;
+  bool executing_ = false;    // changes are skipped only then, the end of execute reports them
+  bool pins_skipped_ = false;
 
   // Changes that already reached the synchronizers, ordered by the cycle in which they become visible.
   // Pins with a bypassed synchronizer do not wait for the others
