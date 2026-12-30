@@ -10,7 +10,6 @@
 
 #include <cstdint>
 
-void renode_gpio_set_pindir_bitset(uint32_t bitset, uint32_t bitmap);
-void renode_gpio_set_pin_bitset(uint32_t bitset, uint32_t bitmap);
-bool renode_gpio_get_pin_state(uint32_t pin);
-uint32_t renode_gpio_get_pin_bitmap();
+// Output levels and output enables of all pins after a change made by PIO block id in the given cycle.
+// rose and fell are the edges of unwatched pins since the previous call
+void renode_drive_pins(uint32_t id, uint64_t cycle, uint32_t levels, uint32_t enables, uint32_t rose, uint32_t fell);

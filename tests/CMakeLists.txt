@@ -8,3 +8,4 @@
 
 add_subdirectory(fifo_blink)
 add_subdirectory(lifecycle)
+add_subdirectory(events)

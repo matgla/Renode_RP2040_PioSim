@@ -8,120 +8,80 @@
 
 #include "pio_statemachine.hpp"
 
+#include <algorithm>
 #include <bit>
-#include <format>
 
-#include "gpio.hpp"
 #include "opcode.hpp"
-#include "renode_log.hpp"
 
 namespace piosim
 {
 
-#ifdef _MSC_VER
-#define FORCE_INLINE __forceinline 
-#else 
-#define FORCE_INLINE __attribute__((always_inline))
-#endif
-
 namespace
 {
 
-inline uint32_t FORCE_INLINE rotate_left(uint32_t data,
-                                                           uint32_t pin_base,
-                                                           uint32_t pin_count)
+constexpr uint32_t bits(uint32_t value, uint32_t position, uint32_t count)
 {
-  pin_base %= 32;
-  const uint32_t mask = ((1ULL << pin_count) - 1) << pin_base;
-  return (std::rotl(data, pin_base) & mask);
+  return (value >> position) & ((1u << count) - 1);
 }
 
-inline uint32_t FORCE_INLINE rotate_right(uint32_t data,
-                                                            uint32_t pin_base,
-                                                            uint32_t pin_count)
+constexpr uint32_t mask(uint32_t count)
 {
-  pin_base %= 32;
-  const uint32_t mask = (1ULL << pin_count) - 1;
-  return (std::rotr(data, pin_base) & mask);
+  return count >= 32 ? ~0u : (1u << count) - 1;
 }
 
-inline uint32_t FORCE_INLINE bitreverse(uint32_t data)
+constexpr uint32_t reverse(uint32_t v)
 {
-  uint32_t o = 0;
-  for (int i = 0; i < 32; ++i)
-  {
-    if ((data & (1 << i)))
-    {
-      o |= static_cast<uint32_t>(1 << (31 - i));
-    }
-  }
-  return o;
+  v = ((v >> 1) & 0x55555555u) | ((v & 0x55555555u) << 1);
+  v = ((v >> 2) & 0x33333333u) | ((v & 0x33333333u) << 2);
+  v = ((v >> 4) & 0x0f0f0f0fu) | ((v & 0x0f0f0f0fu) << 4);
+  v = ((v >> 8) & 0x00ff00ffu) | ((v & 0x00ff00ffu) << 8);
+  return (v >> 16) | (v << 16);
 }
 
 } // namespace
 
-PioStatemachine::PioStatemachine(int id, std::span<const uint16_t> program,
-                                 std::span<bool> irqs)
+PioStatemachine::PioStatemachine(uint32_t id, PioShared &shared)
   : id_{id}
-  , enabled_{false}
-  , clock_divider_{1}
-  , stalled_{false}
-  , sideset_done_{false}
-  , ignore_delay_{false}
-  , program_counter_{0}
-  , wait_for_irq_{std::nullopt}
-  , program_{program}
-  , irqs_{irqs}
-  , x_{0}
-  , y_{0}
-  , osr_{0}
-  , isr_{0}
-  , osr_counter_{32}
-  , isr_counter_{0}
-  , delay_counter_{0}
-  , delay_{0}
-  , dividerCounter_{0}
-  , tx_{}
-  , rx_{}
-  , clock_divider_register_{.frac = 0, .integral = 1}
-  , exec_control_register_{.status_n = 0,
-                           .status_sel = 0,
-                           .wrap_bottom = 0,
-                           .wrap_top = 0x1f,
-                           .out_sticky = 0,
-                           .inline_out_en = 0,
-                           .out_en_sel = 0,
-                           .jump_pin = 0,
-                           .side_pindir = 0,
-                           .side_en = 0,
-                           .exec_stalled = 0}
-  , shift_control_register_{.autopush = 0,
-                            .autopull = 0,
-                            .in_shiftdir = 1,
-                            .out_shiftdir = 1,
-                            .push_threshold = 32,
-                            .pull_threshold = 32,
-                            .fjoin_tx = 0,
-                            .fjoin_rx = 0}
-  , pin_control_register_{.out_base = 0,
-                          .set_base = 0,
-                          .sideset_base = 0,
-                          .in_base = 0,
-                          .out_count = 0,
-                          .set_count = 5,
-                          .sideset_count = 0}
+  , shared_{shared}
 {
-  restart();
+  clock_divider_register(0x00010000);
+  exec_control_register(0x0001f000);
+  shift_control_register(0x000c0000);
+  pin_control_register(0x14000000);
 }
 
-PioStatemachine::~PioStatemachine()
+// ---- Time ----
+
+// Clock divider ticks before the next execution. The divider runs freely, also when the state machine waits
+uint64_t PioStatemachine::ticks_left(uint64_t cycle) const
 {
+  const uint64_t now = cycle << 8;
+  return due_ <= now ? 0 : (due_ - now) / divider_;
 }
 
-void FORCE_INLINE PioStatemachine::log(
-  LogLevel level, const std::string_view &message) const
+// Moves the next execution to the first possible moment not before the cycle
+void PioStatemachine::align(uint64_t cycle)
 {
-  renode_log(level, std::format("SM{}: {}", id_, message));
+  const uint64_t now = cycle << 8;
+  if (due_ < now)
+  {
+    due_ += (now - due_ + period_ - 1) / period_ * period_;
+  }
+}
+
+void PioStatemachine::resume(uint64_t cycle)
+{
+  if (stall_ == Stall::None)
+  {
+    return;
+  }
+  align(cycle);
+  stall_ = Stall::None;
+  period_ = divider_;
+  if (!enabled_ && pending_ >= 0)
+  {
+    stopped_step();
+  }
 }
 
 void PioStatemachine::enable(bool enable)
@@ -130,541 +90,551 @@ void PioStatemachine::enable(bool enable)
   {
     return;
   }
-  log(LogLevel::Debug, std::format(" enabling -> {}", enable));
-  enabled_ = enable;
+  if (!enable)
+  {
+    // The rest of a delay is kept until the state machine is enabled again
+    frozen_ticks_ = ticks_left(shared_.cycle);
+    due_ -= frozen_ticks_ * divider_;
+    enabled_ = false;
+    return;
+  }
+  enabled_ = true;
+  stall_ = Stall::None;
+  period_ = divider_;
+  align(shared_.cycle);
+  due_ += frozen_ticks_ * divider_;
+  frozen_ticks_ = 0;
 }
 
 void PioStatemachine::restart()
 {
-  stalled_ = false;
-  wait_for_irq_ = std::nullopt;
-  osr_ = 0;
   isr_ = 0;
-  osr_counter_ = 32;
-  isr_counter_ = 0;
-  delay_counter_ = 0;
-  delay_ = 0;
-  dividerCounter_ = 0;
+  isr_count_ = 0;
+  osr_count_ = 32;
+  pending_ = -1;
+  irq_wait_ = -1;
+  irq_wait_left_ = false;
+  frozen_ticks_ = 0;
+  due_ -= ticks_left(shared_.cycle) * divider_;
+  resume(shared_.cycle);
 }
 
 void PioStatemachine::clock_divider_restart()
 {
+  due_ = (shared_.cycle << 8) + ticks_left(shared_.cycle) * divider_;
 }
 
-bool FORCE_INLINE PioStatemachine::process_delay()
+// ---- Registers ----
+
+void PioStatemachine::clock_divider_register(uint32_t data)
 {
-  return stalled_ == true ? true : ++delay_counter_ > delay_;
+  const uint64_t ticks = ticks_left(shared_.cycle);
+  due_ -= ticks * divider_;
+  clkdiv_ = data & 0xffffff00;
+  const uint32_t integral = data >> 16;
+  divider_ = (static_cast<uint64_t>(integral == 0 ? 65536 : integral) << 8) | bits(data, 8, 8);
+  due_ += ticks * divider_;
+  resume(shared_.cycle);
+  period_ = divider_;
 }
 
-void PioStatemachine::schedule_delay(uint16_t data)
+uint32_t PioStatemachine::exec_control_register() const
 {
-  const int delay_bits = (5 - pin_control_register_.sideset_count);
-  const int delay_mask = (1 << delay_bits) - 1;
-  const int delay = (data & delay_mask);
-  if (delay != 0)
+  return execctrl_ | (pending_ >= 0 ? 1u << 31 : 0);
+}
+
+void PioStatemachine::exec_control_register(uint32_t data)
+{
+  execctrl_ = data & 0x7fffffff;
+  wrap_top_ = bits(data, 12, 5);
+  wrap_bottom_ = bits(data, 7, 5);
+  resume(shared_.cycle);
+}
+
+void PioStatemachine::shift_control_register(uint32_t data)
+{
+  // Changing FJOIN clears both FIFOs, software uses that on purpose
+  if (((data ^ shiftctrl_) >> 30) != 0)
   {
-    delay_counter_ = 1;
-    delay_ = delay;
+    const bool join_rx = (data >> 31) != 0;
+    const bool join_tx = bits(data, 30, 1) != 0;
+    tx_.resize(join_tx ? 8 : join_rx ? 0 : 4);
+    rx_.resize(join_rx ? 8 : join_tx ? 0 : 4);
   }
+  shiftctrl_ = data;
+  push_threshold_ = bits(data, 20, 5) == 0 ? 32 : bits(data, 20, 5);
+  pull_threshold_ = bits(data, 25, 5) == 0 ? 32 : bits(data, 25, 5);
+  autopush_ = bits(data, 16, 1) != 0;
+  autopull_ = bits(data, 17, 1) != 0;
+  in_right_ = bits(data, 18, 1) != 0;
+  out_right_ = bits(data, 19, 1) != 0;
+  resume(shared_.cycle);
 }
 
-void FORCE_INLINE PioStatemachine::increment_program_counter()
+void PioStatemachine::pin_control_register(uint32_t data)
+{
+  pinctrl_ = data;
+  out_base_ = bits(data, 0, 5);
+  set_base_ = bits(data, 5, 5);
+  side_base_ = bits(data, 10, 5);
+  in_base_ = bits(data, 15, 5);
+  out_count_ = bits(data, 20, 6);
+  set_count_ = bits(data, 26, 3);
+  side_count_ = std::min(5u, bits(data, 29, 3));
+  resume(shared_.cycle);
+}
+
+uint16_t PioStatemachine::current_instruction() const
+{
+  return pending_ >= 0 ? static_cast<uint16_t>(pending_) : shared_.program[pc_];
+}
+
+void PioStatemachine::push_tx(uint32_t data)
+{
+  if (tx_.full())
+  {
+    shared_.fdebug |= 1u << (16 + id_);
+    return;
+  }
+  tx_.push(data);
+  // Autopull takes the word at once, unless the next instruction is an OUT, which does it itself
+  const bool out_is_next = static_cast<OpCode>(current_instruction() >> 13) == OpCode::Out &&
+                           (stall_ != Stall::None || due_ < (shared_.cycle << 8) + divider_);
+  if (enabled_ && !out_is_next)
+  {
+    refill_osr();
+  }
+  wake(Stall::Tx, shared_.cycle);
+}
+
+uint32_t PioStatemachine::pop_rx()
+{
+  if (rx_.empty())
+  {
+    shared_.fdebug |= 1u << (8 + id_);
+    return 0;
+  }
+  const uint32_t r = rx_.pop();
+  wake(Stall::Rx, shared_.cycle);
+  return r;
+}
+
+uint32_t PioStatemachine::stall_flags() const
 {
   if (!enabled_)
   {
-    return;
-  }
-  if (program_counter_ == exec_control_register_.wrap_top)
-  {
-    program_counter_ = exec_control_register_.wrap_bottom;
-  }
-  else
-  {
-    ++program_counter_;
-  }
-}
-
-void FORCE_INLINE PioStatemachine::process_sideset(uint16_t data)
-{
-  const int delay_bits = (5 - pin_control_register_.sideset_count);
-
-  if (!sideset_done_)
-  {
-    if (pin_control_register_.sideset_count > 0)
-    {
-      const uint32_t sideset_bits = exec_control_register_.side_en
-                                      ? pin_control_register_.sideset_count - 1
-                                      : pin_control_register_.sideset_count;
-      const uint32_t sideset_mask = (1ULL << pin_control_register_.sideset_count) - 1;
-      const uint32_t sideset = (data >> delay_bits) & sideset_mask;
-      const uint32_t gpio_bitset =
-        rotate_left(sideset, pin_control_register_.sideset_base,
-                    pin_control_register_.sideset_count);
-      const uint32_t gpio_bitmap = rotate_left(
-        1u << (sideset_bits - 1), pin_control_register_.sideset_base, 32);
-
-      bool enabled = true;
-      if (exec_control_register_.side_en)
-      {
-        if (!(data & (1 << 4)))
-        {
-          enabled = false;
-        }
-      }
-      if (enabled)
-      {
-        if (exec_control_register_.side_pindir)
-        {
-          renode_gpio_set_pindir_bitset(gpio_bitset, gpio_bitmap);
-        }
-        else
-        {
-          renode_gpio_set_pin_bitset(gpio_bitset, gpio_bitmap);
-        }
-      }
-    }
-    sideset_done_ = true;
-  }
-}
-
-inline bool PioStatemachine::jump_condition(uint8_t condition)
-{
-  switch (condition)
-  {
-  case 0:
-    return true;
-  case 1:
-    return x_ == 0;
-  case 2:
-    return x_-- != 0;
-  case 3:
-    return y_ == 0;
-  case 4:
-    return y_-- != 0;
-  case 5:
-    return x_ != y_;
-  case 6:
-    return renode_gpio_get_pin_state(exec_control_register_.jump_pin);
-  case 7:
-    return osr_counter_ < shift_control_register_.pull_threshold;
-  default:
-    return true;
-  }
-}
-
-bool FORCE_INLINE PioStatemachine::process_jump(uint16_t data)
-{
-  const uint8_t condition = static_cast<uint8_t>((data >> 5) & 0x7);
-  const uint8_t address = static_cast<uint8_t>(data & 0x1f);
-
-  bool execute = true;
-  switch (condition)
-  {
-  case 1:
-    execute = x_ == 0;
-    break;
-  case 2:
-    execute = x_-- != 0;
-    break;
-  case 3:
-    execute = y_ == 0;
-    break;
-  case 4:
-    execute = y_-- != 0;
-    break;
-  case 5:
-    execute = x_ != y_;
-    break;
-  case 6:
-    execute = renode_gpio_get_pin_state(exec_control_register_.jump_pin);
-    break;
-  case 7:
-    execute = osr_counter_ < shift_control_register_.pull_threshold;
-    break;
-  }
-
-  if (execute)
-  {
-    program_counter_ = address;
-    return true;
-  }
-
-  increment_program_counter();
-  return true;
-}
-
-bool PioStatemachine::process_wait(uint16_t data)
-{
-  const bool polarity = ((1 << 7) & data) != 0;
-  const uint8_t source = static_cast<uint8_t>((data >> 5) & 0x3);
-  const uint8_t index = static_cast<uint8_t>(data & 0x1f);
-
-  bool condition_met = false;
-  switch (source)
-  {
-  case 0: {
-    bool pin_state = renode_gpio_get_pin_state(index);
-    condition_met = pin_state == polarity;
-    break;
-  }
-  case 1: {
-    const int pin_index = ((index + pin_control_register_.in_base) % 32);
-    const bool pin_state = renode_gpio_get_pin_state(pin_index);
-    condition_met = pin_state == polarity;
-    //   log(LogLevel::Error,
-    //       std::format("Waiting for {}, done: {}", pin_index, condition_met));
-    break;
-  }
-  case 2: {
-    int id = index;
-    if ((index & (1 << 4)) != 0)
-    {
-      id = (id_ + index) % 4;
-    }
-
-    if (irqs_[id])
-    {
-      if (polarity)
-      {
-        irqs_[id] = false;
-      }
-      condition_met = true;
-      break;
-    }
-    return false;
-  }
-  }
-
-  if (condition_met)
-  {
-    increment_program_counter();
-    return true;
-  }
-  return false;
-}
-
-bool PioStatemachine::push_isr()
-{
-  if (rx_.full())
-  {
-    return false;
-  }
-  rx_.push(isr_);
-  isr_ = 0;
-  isr_counter_ = 0;
-  return true;
-}
-
-bool PioStatemachine::process_push(uint16_t data)
-{
-  const bool if_full = (data & (1 << 6)) != 0;
-  const bool block = (data & (1 << 5)) != 0;
-
-  if (if_full)
-  {
-    if (isr_counter_ >= shift_control_register_.push_threshold)
-    {
-      increment_program_counter();
-      return true;
-    }
-  }
-
-  if (rx_.full())
-  {
-    if (block)
-    {
-      return false;
-    }
-  }
-  else
-  {
-    push_isr();
-  }
-  increment_program_counter();
-  return true;
-}
-
-void FORCE_INLINE PioStatemachine::load_osr(uint32_t value)
-{
-  osr_ = value;
-  osr_counter_ = 0;
-}
-
-bool FORCE_INLINE PioStatemachine::load_osr()
-{
-  if (!tx_.empty())
-  {
-    load_osr(tx_.pop());
-    return false;
-  }
-  return true;
-}
-
-bool PioStatemachine::process_pull(uint16_t data)
-{
-  const bool if_empty = (data & (1 << 6)) != 0;
-  const bool block = (data & (1 << 5)) != 0;
-
-  if (if_empty)
-  {
-    if (osr_counter_ >= shift_control_register_.pull_threshold)
-    {
-      increment_program_counter();
-      return true;
-    }
-  }
-
-  if (tx_.empty())
-  {
-    if (block)
-    {
-      return false;
-    }
-    load_osr(x_);
-  }
-  else
-  {
-    load_osr();
-  }
-  increment_program_counter();
-  return true;
-}
-
-bool PioStatemachine::process_pushpull(uint16_t data)
-{
-  const bool is_push = (data & (1 << 7)) == 0;
-  if (is_push)
-  {
-    return PioStatemachine::process_push(data);
-  }
-  else
-  {
-    return PioStatemachine::process_pull(data);
-  }
-}
-
-bool FORCE_INLINE PioStatemachine::write_isr(uint32_t bits,
-                                                               uint32_t data)
-{
-  if (shift_control_register_.autopush &&
-      isr_counter_ >= shift_control_register_.push_threshold)
-  {
-    return !push_isr();
-  }
-
-  if (shift_control_register_.in_shiftdir == 0)
-  {
-    isr_ = (isr_ << bits) | data;
-  }
-  else
-  {
-    isr_ = (isr_ >> bits) | (data << (32 - bits));
-  }
-  isr_counter_ += bits;
-  if (shift_control_register_.autopush &&
-      (isr_counter_ >= shift_control_register_.push_threshold))
-  {
-    return !push_isr();
-  }
-
-  return false;
-}
-
-bool PioStatemachine::process_in(uint16_t data)
-{
-  const uint8_t source = static_cast<uint8_t>((data >> 5) & 0x7);
-  uint8_t bit_count = static_cast<uint8_t>(data & 0x1f);
-  if (bit_count == 0)
-  {
-    bit_count = 32;
-  }
-
-  uint32_t isr_data = 0;
-  switch (source)
-  {
-  case 0: {
-    isr_data = renode_gpio_get_pin_bitmap();
-    const uint32_t mask = (1 << bit_count) - 1;
-    isr_data = rotate_right(isr_data, pin_control_register_.in_base, 32) & mask;
-    break;
-  }
-  case 1: {
-    isr_data = x_;
-    break;
-  }
-  case 2: {
-    isr_data = y_;
-    break;
-  }
-  case 6: {
-    isr_data = isr_;
-    break;
-  }
-  case 7: {
-    isr_data = osr_;
-    break;
-  }
-  default: {
-    isr_data = 0;
-    break;
-  }
-  }
-
-  bool stalled = write_isr(bit_count, isr_data);
-  if (stalled)
-  {
-    return false;
-  }
-  increment_program_counter();
-  return true;
-}
-
-inline uint32_t FORCE_INLINE PioStatemachine::read_osr(
-  uint32_t bits)
-{
-  uint32_t data = 0;
-  const uint32_t mask = static_cast<uint32_t>((1ULL << bits) - 1);
-  if (shift_control_register_.out_shiftdir == 0)
-  {
-    data = (osr_ >> (32U - bits)) & mask;
-    osr_ <<= bits;
-  }
-  else
-  {
-    data = osr_ & mask;
-    osr_ >>= bits;
-  }
-
-  osr_counter_ += bits;
-
-  if (shift_control_register_.autopull &&
-      (osr_counter_ >= shift_control_register_.pull_threshold))
-  {
-    load_osr();
-  }
-  return data;
-}
-
-bool PioStatemachine::process_out(uint16_t data)
-{
-  const uint8_t source = (data >> 5) & 0x7;
-  uint8_t bit_count = data & 0x1f;
-  if (bit_count == 0)
-  {
-    bit_count = 32;
-  }
-
-  if (shift_control_register_.autopull &&
-      osr_counter_ >= shift_control_register_.pull_threshold)
-  {
-    if (!load_osr())
-    {
-      return false;
-    }
-  }
-
-  uint32_t osr_data = read_osr(bit_count);
-  switch (source)
-  {
-  case 0: {
-    const uint32_t pins = rotate_left(osr_data, pin_control_register_.out_base,
-                                      pin_control_register_.out_count);
-    const uint32_t mask = rotate_left((1ULL << pin_control_register_.out_count) - 1,
-                                      pin_control_register_.out_base, 32);
-    renode_gpio_set_pin_bitset(pins, mask);
-    break;
-  }
-  case 1: {
-    x_ = osr_data;
-    break;
-  }
-  case 2: {
-    y_ = osr_data;
-    break;
-  }
-  case 3: {
-    break;
-  }
-  case 4: {
-    const uint32_t pins = rotate_left(osr_data, pin_control_register_.out_base,
-                                      pin_control_register_.out_count);
-    const uint32_t mask = rotate_left((1ULL << pin_control_register_.out_count) - 1,
-                                      pin_control_register_.out_base, 32);
-
-    renode_gpio_set_pindir_bitset(pins, mask);
-    break;
-  }
-  case 5: {
-    program_counter_ = static_cast<uint8_t>(osr_data);
-    return true;
-  }
-  case 6: {
-    isr_ = osr_data;
-    isr_counter_ = bit_count;
-    break;
-  }
-  case 7: {
-    ignore_delay_ = true;
-    return true;
-  }
-  default: {
-    break;
-  }
-  }
-  increment_program_counter();
-
-  return true;
-}
-
-uint32_t FORCE_INLINE PioStatemachine::get_from_source(
-  uint32_t source)
-{
-  switch (source)
-  {
-  case 0:
-    return rotate_right(renode_gpio_get_pin_bitmap(), pin_control_register_.in_base,
-                        32); // pins not supported yet
-  case 1:
-    return x_;
-  case 2:
-    return y_;
-  case 3:
     return 0;
-  case 4:
-    return 0;
-  case 5: {
-    uint32_t data = 0;
-    if (!exec_control_register_.status_sel)
+  }
+  return stall_ == Stall::Tx ? 1u << (24 + id_) : stall_ == Stall::Rx ? 1u << id_ : 0;
+}
+
+void PioStatemachine::execute_immediately(uint16_t instruction)
+{
+  pending_ = instruction;
+  irq_wait_pending_ = false;
+  stall_ = Stall::None;
+  stopped_step();
+}
+
+// Executes the pending instruction outside of the normal flow, it does not wait for the clock divider
+void PioStatemachine::stopped_step()
+{
+  const uint64_t due = due_;
+  // In a stopped state machine autopull still runs before every instruction. OUT pulls itself and then completes
+  if (!enabled_ && static_cast<OpCode>(pending_ >> 13) != OpCode::Out)
+  {
+    refill_osr();
+  }
+  const bool was_empty = autopull_ && osr_count_ >= pull_threshold_;
+  step(0);
+  if (!enabled_ && pending_ >= 0 && stall_ == Stall::None && was_empty)
+  {
+    step(0);
+  }
+  due_ = due;
+  if (enabled_)
+  {
+    align(shared_.cycle);
+  }
+}
+
+// ---- Execution ----
+
+void PioStatemachine::step(uint64_t limit)
+{
+  const bool from_pending = pending_ >= 0;
+  const uint16_t instruction = current_instruction();
+  const uint32_t field = bits(instruction, 8, 5);
+  const uint32_t pc = pc_;
+  const OpCode opcode = static_cast<OpCode>(instruction >> 13);
+
+  jumped_ = false;
+  next_pending_ = -1;
+
+  Stall stall = Stall::None;
+  if (irq_wait_ >= 0 && irq_wait_pending_ == from_pending)
+  {
+    if ((shared_.irq >> irq_wait_ & 1) != 0)
     {
-      if (tx_.size() < exec_control_register_.status_n)
-      {
-        data = ~data;
-      }
+      stall = Stall::Irq;
     }
     else
     {
-      if (rx_.size() < exec_control_register_.status_n)
+      irq_wait_ = -1;
+      if (irq_wait_left_)
       {
-        data = ~data;
+        // The wait held back an instruction that was not executed yet
+        irq_wait_left_ = false;
+        irq_wait_passes_ = true;
+        stall = execute(instruction);
+        irq_wait_passes_ = false;
       }
     }
-    return data;
   }
-  case 6:
-    return isr_;
-  case 7:
-    return osr_;
+  else
+  {
+    stall = execute(instruction);
   }
-  return 0;
+
+  // Side-set wins over OUT and SET of the same instruction and also happens when the instruction stalls
+  if (side_count_ != 0)
+  {
+    side_set(field);
+  }
+
+  if (opcode != OpCode::Out && enabled_)
+  {
+    refill_osr();
+  }
+
+  if (stall != Stall::None)
+  {
+    due_ += divider_;
+    stall_ = stall == Stall::Refill ? Stall::None : stall;
+    return;
+  }
+
+  pending_ = next_pending_;
+  if (from_pending && irq_wait_ >= 0 && !irq_wait_pending_)
+  {
+    // An instruction written during IRQ WAIT moves the program on, but the wait lasts until the flag is cleared
+    irq_wait_left_ = true;
+    if (!jumped_)
+    {
+      advance();
+    }
+  }
+  else if (!jumped_ && !from_pending)
+  {
+    advance();
+  }
+
+  // The delay of OUT EXEC and MOV EXEC is ignored
+  const uint32_t delay = next_pending_ >= 0 ? 0 : field & mask(5 - side_count_);
+  const uint64_t duration = divider_ * (1 + delay);
+  due_ += duration;
+
+  // An instruction that only jumps to itself does not have to be executed again and again
+  if (opcode == OpCode::Jmp && jumped_ && !from_pending && pc_ == pc)
+  {
+    const uint32_t condition = bits(instruction, 5, 3);
+    if (condition == 2 || condition == 4)
+    {
+      uint32_t &counter = condition == 2 ? x_ : y_;
+      if (limit > due_)
+      {
+        const uint64_t n = std::min<uint64_t>((limit - due_) / duration, counter);
+        counter -= static_cast<uint32_t>(n);
+        due_ += n * duration;
+      }
+    }
+    else if (condition != 7) // OSRE can change with a background autopull
+    {
+      period_ = duration;
+      stall_ = condition == 6 ? Stall::Pin : Stall::Forever;
+    }
+  }
 }
 
-bool PioStatemachine::process_mov(uint16_t immediateData)
+Stall PioStatemachine::execute(uint16_t instruction)
 {
-  const uint16_t destination = static_cast<uint16_t>((immediateData >> 5) & 0x7);
-  const uint16_t source = static_cast<uint16_t>(immediateData & 0x7);
-  const uint16_t operation = static_cast<uint16_t>((immediateData >> 3) & 0x03);
+  const uint32_t a = bits(instruction, 5, 3);
+  const uint32_t n = bits(instruction, 0, 5);
+  switch (static_cast<OpCode>(instruction >> 13))
+  {
+  case OpCode::Jmp: {
+    bool take = true;
+    switch (a)
+    {
+    case 1:
+      take = x_ == 0;
+      break;
+    case 2:
+      take = x_-- != 0;
+      break;
+    case 3:
+      take = y_ == 0;
+      break;
+    case 4:
+      take = y_-- != 0;
+      break;
+    case 5:
+      take = x_ != y_;
+      break;
+    case 6:
+      take = (shared_.inputs >> bits(execctrl_, 24, 5) & 1) != 0;
+      break;
+    case 7:
+      take = osr_count_ < pull_threshold_;
+      break;
+    }
+    if (take)
+    {
+      jump(n);
+    }
+    return Stall::None;
+  }
+  case OpCode::Wait: {
+    const uint32_t polarity = a >> 2;
+    switch (a & 3)
+    {
+    case 0:
+      return (shared_.inputs >> n & 1) == polarity ? Stall::None : Stall::Pin;
+    case 1:
+      return (shared_.inputs >> ((n + in_base_) & 31) & 1) == polarity ? Stall::None : Stall::Pin;
+    case 2: {
+      const uint32_t flag = irq_index(n);
+      if ((shared_.irq >> flag & 1u) != polarity)
+      {
+        return Stall::Irq;
+      }
+      if (polarity != 0)
+      {
+        shared_.outputs.irq_clear |= static_cast<uint8_t>(1u << flag);
+      }
+      return Stall::None;
+    }
+    }
+    return Stall::None;
+  }
+  case OpCode::In:
+    return execute_in(a, n == 0 ? 32 : n);
+  case OpCode::Out:
+    return execute_out(a, n == 0 ? 32 : n);
+  case OpCode::PushPull: {
+    const bool conditional = (a & 2) != 0;
+    const bool block = (a & 1) != 0;
+    return (a & 4) == 0 ? execute_push(conditional, block) : execute_pull(conditional, block);
+  }
+  case OpCode::Mov:
+    return execute_mov(a, n >> 3, n & 7);
+  case OpCode::Irq:
+    return execute_irq(a, n);
+  case OpCode::Set:
+    switch (a)
+    {
+    case 0:
+      write_levels(n, set_base_, set_count_);
+      break;
+    case 1:
+      x_ = n;
+      break;
+    case 2:
+      y_ = n;
+      break;
+    case 4:
+      write_enables(n, set_base_, set_count_);
+      break;
+    }
+    return Stall::None;
+  }
+  return Stall::None;
+}
 
-  uint32_t data = get_from_source(source);
+Stall PioStatemachine::execute_in(uint32_t source, uint32_t count)
+{
+  const uint32_t total = std::min(32u, isr_count_ + count);
+  const bool push = autopush_ && total >= push_threshold_;
+  if (push && rx_.full())
+  {
+    shared_.fdebug |= 1u << id_;
+    return Stall::Rx;
+  }
+
+  uint32_t data = 0;
+  switch (source)
+  {
+  case 0:
+    data = read_pins();
+    break;
+  case 1:
+    data = x_;
+    break;
+  case 2:
+    data = y_;
+    break;
+  case 6:
+    data = isr_;
+    break;
+  case 7:
+    data = osr_;
+    break;
+  }
+
+  if (count == 32)
+  {
+    isr_ = data;
+  }
+  else if (in_right_)
+  {
+    isr_ = (isr_ >> count) | (data << (32 - count));
+  }
+  else
+  {
+    isr_ = (isr_ << count) | (data & mask(count));
+  }
+  isr_count_ = total;
+  if (push)
+  {
+    push_isr();
+  }
+  return Stall::None;
+}
+
+Stall PioStatemachine::execute_out(uint32_t destination, uint32_t count)
+{
+  if (autopull_ && osr_count_ >= pull_threshold_)
+  {
+    if (tx_.empty())
+    {
+      shared_.fdebug |= 1u << (24 + id_);
+      return Stall::Tx;
+    }
+    refill_osr();
+    return Stall::Refill;
+  }
+
+  uint32_t data = osr_;
+  if (count == 32)
+  {
+    osr_ = 0;
+  }
+  else if (out_right_)
+  {
+    data &= mask(count);
+    osr_ >>= count;
+  }
+  else
+  {
+    data >>= 32 - count;
+    osr_ <<= count;
+  }
+  osr_count_ = std::min(32u, osr_count_ + count);
+  if (enabled_)
+  {
+    refill_osr();
+  }
+
+  switch (destination)
+  {
+  case 0:
+    out_pins(data);
+    break;
+  case 1:
+    x_ = data;
+    break;
+  case 2:
+    y_ = data;
+    break;
+  case 4:
+    write_enables(data, out_base_, out_count_);
+    break;
+  case 5:
+    jump(data);
+    break;
+  case 6:
+    isr_ = data;
+    isr_count_ = count;
+    break;
+  case 7:
+    next_pending_ = static_cast<uint16_t>(data);
+    break;
+  }
+  return Stall::None;
+}
+
+Stall PioStatemachine::execute_push(bool if_full, bool block)
+{
+  if (if_full && isr_count_ < push_threshold_)
+  {
+    return Stall::None;
+  }
+  if (rx_.full())
+  {
+    shared_.fdebug |= 1u << id_;
+    if (block)
+    {
+      return Stall::Rx;
+    }
+    isr_ = 0;
+    isr_count_ = 0;
+    return Stall::None;
+  }
+  push_isr();
+  return Stall::None;
+}
+
+Stall PioStatemachine::execute_pull(bool if_empty, bool block)
+{
+  // With autopull a PULL is a no-op when the OSR is already full
+  if ((if_empty && osr_count_ < pull_threshold_) || (autopull_ && osr_count_ == 0))
+  {
+    return Stall::None;
+  }
+  if (!tx_.empty())
+  {
+    osr_ = tx_.pop();
+    shared_.outputs.fifo_moved |= static_cast<uint8_t>(1u << id_);
+  }
+  else if (block)
+  {
+    shared_.fdebug |= 1u << (24 + id_);
+    return Stall::Tx;
+  }
+  else
+  {
+    osr_ = x_;
+  }
+  osr_count_ = 0;
+  return Stall::None;
+}
+
+Stall PioStatemachine::execute_mov(uint32_t destination, uint32_t operation, uint32_t source)
+{
+  uint32_t data = 0;
+  switch (source)
+  {
+  case 0:
+    data = read_pins();
+    break;
+  case 1:
+    data = x_;
+    break;
+  case 2:
+    data = y_;
+    break;
+  case 5: {
+    const std::size_t level = bits(execctrl_, 4, 1) != 0 ? rx_.size() : tx_.size();
+    data = level < bits(execctrl_, 0, 4) ? ~0u : 0;
+    break;
+  }
+  case 6:
+    data = isr_;
+    break;
+  case 7:
+    data = osr_;
+    break;
+  }
 
   if (operation == 1)
   {
@@ -672,419 +642,146 @@ bool PioStatemachine::process_mov(uint16_t immediateData)
   }
   else if (operation == 2)
   {
-    data = bitreverse(data);
+    data = reverse(data);
   }
 
   switch (destination)
   {
-  case 0: {
-    const uint32_t mask = rotate_left((1ULL << pin_control_register_.out_count),
-                                      pin_control_register_.out_base, 32);
-    const uint32_t state = rotate_left(data, pin_control_register_.out_base,
-                                       pin_control_register_.out_count);
-
-    renode_gpio_set_pin_bitset(state, mask);
+  case 0:
+    out_pins(data);
     break;
-  }
-  case 1: {
+  case 1:
     x_ = data;
     break;
-  }
-  case 2: {
+  case 2:
     y_ = data;
     break;
-  }
-  case 3: {
+  case 4:
+    next_pending_ = static_cast<uint16_t>(data);
     break;
-  }
-  case 4: {
-    ignore_delay_ = true;
-    return true;
-  }
-  case 5: {
-    program_counter_ = static_cast<uint8_t>(data);
-    return true;
-  }
-  case 6: {
+  case 5:
+    jump(data);
+    break;
+  case 6:
     isr_ = data;
-    isr_counter_ = 0;
+    isr_count_ = 0;
     break;
-  }
-  case 7: {
+  case 7:
     osr_ = data;
-    osr_counter_ = 0;
+    osr_count_ = 0;
     break;
   }
-  }
-  increment_program_counter();
-
-  return true;
+  return Stall::None;
 }
 
-bool PioStatemachine::process_irq(uint16_t data)
+Stall PioStatemachine::execute_irq(uint32_t operation, uint32_t index)
 {
-  if (wait_for_irq_)
+  const uint32_t flag = irq_index(index);
+  if ((operation & 2) != 0)
   {
-    if (irqs_[*wait_for_irq_] == false)
+    shared_.outputs.irq_clear |= static_cast<uint8_t>(1u << flag);
+    return Stall::None;
+  }
+  shared_.outputs.irq_set |= static_cast<uint8_t>(1u << flag);
+  // An IRQ WAIT that was itself held back by an earlier one only sets its flag
+  if ((operation & 1) != 0 && !irq_wait_passes_)
+  {
+    irq_wait_left_ = false;
+    irq_wait_ = static_cast<int8_t>(flag);
+    irq_wait_pending_ = pending_ >= 0;
+    return Stall::Irq;
+  }
+  return Stall::None;
+}
+
+void PioStatemachine::side_set(uint32_t field)
+{
+  uint32_t value = field >> (5 - side_count_);
+  uint32_t count = side_count_;
+  if (bits(execctrl_, 30, 1) != 0)
+  {
+    --count;
+    if ((value >> count & 1) == 0)
     {
-      increment_program_counter();
-      return true;
+      return;
     }
-    return false;
   }
-
-  const bool clear = (data & (1 << 6)) != 0;
-  const bool wait = (data & (1 << 5)) != 0;
-  const uint8_t index = static_cast<uint8_t>(data & 0x1f);
-
-  int id = index;
-  if ((id & (1 << 4)) != 0)
+  if (bits(execctrl_, 29, 1) != 0)
   {
-    id = (id_ + index) % 4;
-  }
-
-  if (clear)
-  {
-    irqs_[id] = false;
-    increment_program_counter();
-    return true;
+    write_enables(value, side_base_, count);
   }
   else
   {
-    irqs_[id] = true;
-    if (wait)
-    {
-      wait_for_irq_ = static_cast<uint8_t>(id);
-    }
+    write_levels(value, side_base_, count);
   }
-
-  return true;
 }
 
-bool PioStatemachine::process_set(uint16_t immediateData)
-{
-  const uint8_t destination = static_cast<uint8_t>((immediateData >> 5) & 0x7);
-  const uint8_t data = static_cast<uint8_t>(immediateData & 0x1f);
+// ---- Helpers ----
 
-  switch (destination)
+void PioStatemachine::jump(uint32_t address)
+{
+  pc_ = address & 31;
+  jumped_ = true;
+}
+
+void PioStatemachine::advance()
+{
+  pc_ = static_cast<uint8_t>(pc_ == wrap_top_ ? wrap_bottom_ : (pc_ + 1) & 31);
+}
+
+void PioStatemachine::out_pins(uint32_t value)
+{
+  // INLINE_OUT_EN: one bit of the data decides if the pins are written
+  if (bits(execctrl_, 18, 1) != 0 && (value >> bits(execctrl_, 19, 5) & 1) == 0)
   {
-  case 0: {
-    const uint32_t mask = rotate_left((1ULL << pin_control_register_.set_count) - 1,
-                                      pin_control_register_.set_base, 32);
-    const uint32_t state = rotate_left(data, pin_control_register_.set_base,
-                                       pin_control_register_.set_count);
-
-    renode_gpio_set_pin_bitset(state, mask);
-    break;
+    return;
   }
-  case 1: {
-    x_ = data;
-    break;
-  }
-  case 2: {
-    y_ = data;
-    break;
-  }
-  case 4: {
-    const uint32_t mask = rotate_left((1ULL << pin_control_register_.set_count) - 1,
-                                      pin_control_register_.set_base, 32);
-    const uint32_t state = rotate_left(data, pin_control_register_.set_base,
-                                       pin_control_register_.set_count);
-
-    renode_gpio_set_pindir_bitset(state, mask);
-    break;
-  }
-  }
-  increment_program_counter();
-  return true;
+  write_levels(value, out_base_, out_count_);
 }
 
-bool PioStatemachine::step()
+void PioStatemachine::write_levels(uint32_t value, uint32_t base, uint32_t count)
 {
-  if (!enabled_)
+  const uint32_t m = std::rotl(mask(count), static_cast<int>(base));
+  auto &o = shared_.outputs;
+  o.level = (o.level & ~m) | (std::rotl(value, static_cast<int>(base)) & m);
+  o.level_mask |= m;
+}
+
+void PioStatemachine::write_enables(uint32_t value, uint32_t base, uint32_t count)
+{
+  const uint32_t m = std::rotl(mask(count), static_cast<int>(base));
+  auto &o = shared_.outputs;
+  o.enable = (o.enable & ~m) | (std::rotl(value, static_cast<int>(base)) & m);
+  o.enable_mask |= m;
+}
+
+void PioStatemachine::push_isr()
+{
+  rx_.push(isr_);
+  isr_ = 0;
+  isr_count_ = 0;
+  shared_.outputs.fifo_moved |= static_cast<uint8_t>(16u << id_);
+}
+
+void PioStatemachine::refill_osr()
+{
+  if (autopull_ && osr_count_ >= pull_threshold_ && !tx_.empty())
   {
-    return true;
-  }
-
-
-  if (++dividerCounter_ < clock_divider_)
-  {
-    return true;
-  }
-  dividerCounter_ = 0;
-
-  if (delay_counter_ < delay_)
-  {
-    ++delay_counter_;
-    return true;
-  }
-
-  current_instruction_ = program_[program_counter_];
-  return run_step();
-}
-
-bool FORCE_INLINE PioStatemachine::run_step()
-{
-  const OpCode opcode = static_cast<OpCode>(current_instruction_ >> 13);
-  const uint16_t delay_or_sideset = (current_instruction_ >> 8) & 0x1f;
-  const uint16_t immediate_data = current_instruction_ & 0xff;
-
-  process_sideset(delay_or_sideset);
-
-  bool finished = false;
-
-  switch (opcode)
-  {
-  case OpCode::Jmp: {
-    finished = process_jump(immediate_data);
-    break;
-  }
-  case OpCode::Wait: {
-    finished = process_wait(immediate_data);
-    break;
-  }
-  case OpCode::In: {
-    finished = process_in(immediate_data);
-    break;
-  }
-
-  case OpCode::Out: {
-    finished = process_out(immediate_data);
-    break;
-  }
-  case OpCode::PushPull: {
-    finished = process_pushpull(immediate_data);
-    break;
-  }
-
-  case OpCode::Mov: {
-    finished = process_mov(immediate_data);
-    break;
-  }
-  case OpCode::Irq: {
-    finished = process_irq(immediate_data);
-    break;
-  }
-  case OpCode::Set: {
-    finished = process_set(immediate_data);
-    break;
-  }
-  }
-
-  if (finished)
-  {
-    if (!ignore_delay_)
-    {
-      const int delay_bits = (5 - pin_control_register_.sideset_count);
-      const int delay_mask = (1 << delay_bits) - 1;
-      const int delay = (delay_or_sideset & delay_mask);
-      if (delay != 0)
-      {
-        delay_counter_ = 0;
-        delay_ = delay;
-      }
-    }
-    ignore_delay_ = false;
-    sideset_done_ = false;
-    stalled_ = false;
-
-    return true;
-  }
-
-  stalled_ = true;
-  return false;
-}
-
-const Fifo &PioStatemachine::tx_fifo() const
-{
-  return tx_;
-}
-
-const Fifo &PioStatemachine::rx_fifo() const
-{
-  return rx_;
-}
-
-void PioStatemachine::push_tx(uint32_t data)
-{
-  tx_.push(data);
-}
-
-uint32_t PioStatemachine::pop_rx()
-{
-  uint32_t r = rx_.pop();
-  return r;
-}
-
-uint32_t PioStatemachine::clock_divider_register() const
-{
-  return Register<SMClockDivider>{.reg =
-                                    {
-                                      ._r = 0,
-                                      .frac = clock_divider_register_.frac,
-                                      .integral = clock_divider_register_.integral,
-                                    }}
-    .value;
-}
-
-void PioStatemachine::clock_divider_register(uint32_t data)
-{
-  Register<SMClockDivider> reg{.value = data};
-  clock_divider_register_.frac = reg.reg.frac;
-  clock_divider_register_.integral = reg.reg.integral;
-
-  double integral = static_cast<double>(clock_divider_register_.integral);
-  if (clock_divider_register_.integral == 0)
-  {
-    integral = 65536;
-  }
-
-  double frac = clock_divider_register_.frac;
-  clock_divider_ = integral + (frac / 256);
-
-  renode_log(LogLevel::Debug,
-             std::format("SM{}: changed clock divider to: {}", id_, clock_divider_));
-}
-
-uint32_t PioStatemachine::exec_control_register() const
-{
-  return Register<SMExecControl>{
-    .reg =
-      {
-        .status_n = exec_control_register_.status_n,
-        .status_sel = exec_control_register_.status_sel,
-        ._reserved = 0,
-        .wrap_bottom = exec_control_register_.wrap_bottom,
-        .wrap_top = exec_control_register_.wrap_top,
-        .out_sticky = exec_control_register_.out_sticky,
-        .inline_out_en = exec_control_register_.inline_out_en,
-        .out_en_sel = exec_control_register_.out_en_sel,
-        .jump_pin = exec_control_register_.jump_pin,
-        .side_pindir = exec_control_register_.side_pindir,
-        .side_en = exec_control_register_.side_en,
-        .exec_stalled = exec_control_register_.exec_stalled,
-      }}
-    .value;
-}
-
-void PioStatemachine::exec_control_register(uint32_t data)
-{
-  Register<SMExecControl> reg = {.value = data};
-
-  exec_control_register_.status_n = reg.reg.status_n;
-  exec_control_register_.status_sel = reg.reg.status_sel;
-  exec_control_register_.wrap_bottom = reg.reg.wrap_bottom;
-  exec_control_register_.wrap_top = reg.reg.wrap_top;
-  exec_control_register_.out_sticky = reg.reg.out_sticky;
-  exec_control_register_.inline_out_en = reg.reg.inline_out_en;
-  exec_control_register_.out_en_sel = reg.reg.out_en_sel;
-  exec_control_register_.jump_pin = reg.reg.jump_pin;
-  exec_control_register_.side_pindir = reg.reg.side_pindir;
-  exec_control_register_.side_en = reg.reg.side_en;
-  exec_control_register_.exec_stalled = reg.reg.exec_stalled;
-}
-
-uint32_t PioStatemachine::shift_control_register() const
-{
-  return Register<SMShiftControl>{
-    .reg =
-      {
-        ._reserved = 0,
-        .autopush = shift_control_register_.autopush,
-        .autopull = shift_control_register_.autopull,
-        .in_shiftdir = shift_control_register_.in_shiftdir,
-        .out_shiftdir = shift_control_register_.out_shiftdir,
-        .push_threshold = shift_control_register_.push_threshold,
-        .pull_threshold = shift_control_register_.pull_threshold,
-        .fjoin_tx = shift_control_register_.fjoin_tx,
-        .fjoin_rx = shift_control_register_.fjoin_rx,
-      }}
-    .value;
-}
-
-void PioStatemachine::shift_control_register(uint32_t data)
-{
-  Register<SMShiftControl> reg{.value = data};
-
-  shift_control_register_.autopush = reg.reg.autopush;
-  shift_control_register_.autopull = reg.reg.autopull;
-  shift_control_register_.in_shiftdir = reg.reg.in_shiftdir;
-  shift_control_register_.out_shiftdir = reg.reg.out_shiftdir;
-  shift_control_register_.push_threshold =
-    reg.reg.push_threshold == 0 ? 32 : static_cast<uint8_t>(reg.reg.push_threshold);
-  shift_control_register_.pull_threshold =
-    reg.reg.pull_threshold == 0 ? 32 : static_cast<uint8_t>(reg.reg.pull_threshold);
-  shift_control_register_.fjoin_tx = reg.reg.fjoin_tx;
-  shift_control_register_.fjoin_rx = reg.reg.fjoin_rx;
-
-  if (shift_control_register_.fjoin_tx != 0 && shift_control_register_.fjoin_rx == 0)
-  {
-    tx_.resize(8);
-    rx_.resize(0);
-    log(LogLevel::Noisy, "Joining TX FIFO");
-  }
-  else if (shift_control_register_.fjoin_rx != 0 &&
-           shift_control_register_.fjoin_tx == 0)
-  {
-    tx_.resize(0);
-    rx_.resize(8);
-    log(LogLevel::Noisy, "Joining RX FIFO");
-  }
-  else if (shift_control_register_.fjoin_rx == 1 &&
-           shift_control_register_.fjoin_tx == 1)
-  {
-    tx_.resize(0);
-    rx_.resize(0);
-    log(LogLevel::Noisy, "Joining RX&TX FIFO");
-  }
-  else
-  {
-    tx_.resize(4);
-    rx_.resize(4);
-    log(LogLevel::Noisy, "Unoining FIFOs");
+    osr_ = tx_.pop();
+    osr_count_ = 0;
+    shared_.outputs.fifo_moved |= static_cast<uint8_t>(1u << id_);
   }
 }
 
-uint32_t PioStatemachine::pin_control_register() const
+uint32_t PioStatemachine::read_pins() const
 {
-  return Register<SMPinControl>{
-    .reg = {.out_base = pin_control_register_.out_base,
-            .set_base = pin_control_register_.set_base,
-            .sideset_base = pin_control_register_.sideset_base,
-            .in_base = pin_control_register_.in_base,
-            .out_count = pin_control_register_.out_count,
-            .set_count = pin_control_register_.set_count,
-            .sideset_count = pin_control_register_.sideset_count}}
-    // namespace piosim
-    .value;
+  return std::rotr(shared_.inputs, static_cast<int>(in_base_));
 }
 
-void PioStatemachine::pin_control_register(uint32_t data)
+// Bit 4 makes the two lowest bits relative to the state machine
+uint32_t PioStatemachine::irq_index(uint32_t index) const
 {
-  Register<SMPinControl> reg{.value = data};
-  pin_control_register_.out_base = reg.reg.out_base;
-  pin_control_register_.set_base = reg.reg.set_base;
-  pin_control_register_.sideset_base = reg.reg.sideset_base;
-  pin_control_register_.in_base = reg.reg.in_base;
-  pin_control_register_.out_count = reg.reg.out_count;
-  pin_control_register_.set_count = reg.reg.set_count;
-  pin_control_register_.sideset_count = reg.reg.sideset_count;
-}
-
-uint8_t PioStatemachine::program_counter() const
-{
-  return program_counter_;
-}
-
-uint16_t PioStatemachine::current_instruction() const
-{
-  return current_instruction_;
-}
-
-void PioStatemachine::execute_immediately(uint16_t instruction)
-{
-  current_instruction_ = instruction;
-  run_step();
+  return (index & 16) == 0 ? index & 7 : (index & 4) | ((index + id_) & 3);
 }
 
 } // namespace piosim
