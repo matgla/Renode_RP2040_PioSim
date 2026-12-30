@@ -25,3 +25,8 @@ target_include_directories(piosim
   PUBLIC 
     ${PROJECT_SOURCE_DIR}
 )
+
+if (MINGW)
+  # The runtime is linked statically (-static). Its functions must not be exported, a program with its own copy doesn't link then
+  target_link_options(piosim PRIVATE "-Wl,--exclude-libs,ALL")
+endif ()
