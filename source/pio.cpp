@@ -22,6 +22,9 @@ namespace
 
 constexpr uint32_t sm_stride = 0x18;
 constexpr uint64_t synchronizer_latency = 2;
+// A pin set by the program is visible to it after 4 cycles, 2 with the synchronizer bypassed. The output register and
+// the synchronizer give 3 and 1, so there is one more register. Measured on RP2350
+constexpr uint64_t input_latency = 1;
 
 enum Address : uint32_t
 {
@@ -630,6 +633,7 @@ void PioSimulator::take_input_changes(uint64_t latency)
 
 void PioSimulator::add_input_change(uint32_t levels, uint32_t mask, uint64_t latency)
 {
+  latency += input_latency;
   const uint32_t direct = mask & sync_bypass_;
   if (direct != 0)
   {
