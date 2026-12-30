@@ -594,7 +594,7 @@ Stall PioStatemachine::execute_pull(bool if_empty, bool block)
   if (!tx_.empty())
   {
     osr_ = tx_.pop();
-    shared_.outputs.fifo_moved = true;
+    shared_.outputs.fifo_moved |= static_cast<uint8_t>(1u << id_);
   }
   else if (block)
   {
@@ -760,7 +760,7 @@ void PioStatemachine::push_isr()
   rx_.push(isr_);
   isr_ = 0;
   isr_count_ = 0;
-  shared_.outputs.fifo_moved = true;
+  shared_.outputs.fifo_moved |= static_cast<uint8_t>(16u << id_);
 }
 
 void PioStatemachine::refill_osr()
@@ -769,7 +769,7 @@ void PioStatemachine::refill_osr()
   {
     osr_ = tx_.pop();
     osr_count_ = 0;
-    shared_.outputs.fifo_moved = true;
+    shared_.outputs.fifo_moved |= static_cast<uint8_t>(1u << id_);
   }
 }
 

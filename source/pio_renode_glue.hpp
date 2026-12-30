@@ -23,5 +23,6 @@ extern "C"
   uint64_t pio_cycle_ex(int id);
   void pio_report_all_writes_ex(int id, uint32_t enable);
   void pio_set_unwatched_pins_ex(int id, uint32_t unwatched, uint32_t unconnected);
+  void pio_attach_streams_ex(int id, void *streams);
 
 } // extern "C"

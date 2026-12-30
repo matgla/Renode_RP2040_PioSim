@@ -86,7 +86,9 @@ void PioSimulator::reset(int id)
   // Cycles are counted from the start of the emulation, a reset does not turn the time back
   if (slot(id) != nullptr)
   {
+    Stream *streams = slot(id)->streams_;
     slot(id) = std::unique_ptr<PioSimulator>(new PioSimulator(static_cast<uint32_t>(id), slot(id)->cycle()));
+    slot(id)->attach_streams(streams);
   }
 }
 
@@ -369,6 +371,12 @@ uint32_t PioSimulator::execute(uint32_t cycles)
   executing_ = true;
   run_forced();
   take_input_changes(synchronizer_latency);
+  if (!serve_streams(0))
+  {
+    executing_ = false;
+    return 0;
+  }
+  const uint32_t interrupt_lines = signals() & 3;
 
   while (true)
   {
@@ -410,9 +418,14 @@ uint32_t PioSimulator::execute(uint32_t cycles)
         sm.step(target << 8);
       }
     }
-    if (finish_cycle())
+    if (const uint8_t moved = finish_cycle(); moved != 0 || irq_changed_)
     {
       ++shared_.cycle;
+      const bool served = serve_streams(moved);
+      if (served && !irq_changed_ && (signals() & 3) == interrupt_lines)
+      {
+        continue;
+      }
       if (shared_.cycle >= target)
       {
         report_skipped_pins();
@@ -457,11 +470,41 @@ void PioSimulator::begin_cycle()
   shared_.outputs = {};
 }
 
-// Applies what the state machines did. Returns true when the FIFO levels or interrupt flags changed
-bool PioSimulator::finish_cycle()
+// Moves words between FIFOs and streams. Returns false when the caller has to serve one of the moved FIFOs
+// or a stream has ended and its FIFO still requests
+bool PioSimulator::serve_streams(uint8_t moved)
+{
+  bool served = true;
+  for (uint32_t i = 0; i < sm_.size(); ++i)
+  {
+    auto &sm = sm_[i];
+    if (streams_ != nullptr)
+    {
+      auto &tx = streams_[i];
+      while (tx.used < tx.count && !sm.tx_fifo().full())
+      {
+        sm.push_tx(tx.words[tx.used++]);
+      }
+      served &= tx.count == 0 || tx.used < tx.count || sm.tx_fifo().full();
+      auto &rx = streams_[sm_.size() + i];
+      while (rx.used < rx.count && !sm.rx_fifo().empty())
+      {
+        rx.words[rx.used++] = sm.pop_rx();
+      }
+      served &= rx.count == 0 || rx.used < rx.count || sm.rx_fifo().empty();
+    }
+    served &= (moved >> i & 1) == 0 || sm.tx_fifo().full();
+    served &= (moved >> (4 + i) & 1) == 0 || sm.rx_fifo().empty();
+  }
+  return served;
+}
+
+// Applies what the state machines did. Returns the FIFOs that were used
+uint8_t PioSimulator::finish_cycle()
 {
   const auto o = shared_.outputs;
-  if ((o.irq_set | o.irq_clear) != 0)
+  irq_changed_ = (o.irq_set | o.irq_clear) != 0;
+  if (irq_changed_)
   {
     shared_.irq = static_cast<uint8_t>((shared_.irq & ~o.irq_clear) | o.irq_set);
     wake_all(Stall::Irq, shared_.cycle + 1);
@@ -498,7 +541,7 @@ bool PioSimulator::finish_cycle()
       pins_skipped_ = true;
     }
   }
-  return o.fifo_moved || (o.irq_set | o.irq_clear) != 0;
+  return o.fifo_moved;
 }
 
 void PioSimulator::report_pins()

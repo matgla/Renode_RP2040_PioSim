@@ -9,6 +9,7 @@
 // Cycles without any activity are skipped. That must not be visible: a waiting state machine does not stop the others,
 // and pin changes are reported with the cycle in which they happen, however many cycles are executed at once.
 
+#include <array>
 #include <cstdint>
 #include <cstdio>
 #include <cstdlib>
@@ -16,6 +17,7 @@
 #include <random>
 #include <vector>
 
+#include "source/pio.hpp"
 #include "source/pio_renode_glue.hpp"
 
 extern "C" void renode_external_attach__ActionUInt32UInt64UInt32UInt32UInt32UInt32__DrivePins(
@@ -172,6 +174,116 @@ Result run_random(uint32_t seed, uint32_t unwatched, uint32_t chunk)
   return result;
 }
 
+// All FIFOs of random programs are served by a "DMA": word by word whenever execute returns, or by streams
+struct Transfers
+{
+  std::vector<std::array<uint64_t, 3>> pins;
+  std::array<std::vector<uint32_t>, 4> received;
+  std::array<uint32_t, 4> sent;
+  uint32_t address;
+  std::size_t returns;
+  bool operator==(const Transfers &o) const
+  {
+    return pins == o.pins && received == o.received && sent == o.sent && address == o.address;
+  }
+};
+
+std::vector<std::array<uint64_t, 3>> *trace = nullptr;
+std::array<piosim::PioSimulator::Stream, piosim::PioSimulator::number_of_streams> streams;
+
+void on_traced_drive(uint32_t, uint64_t cycle, uint32_t levels, uint32_t enables, uint32_t, uint32_t)
+{
+  trace->push_back({cycle, levels, enables});
+}
+
+uint32_t word(uint32_t sm, uint32_t index)
+{
+  return (index * 0x9e3779b9u) ^ (sm << 5);
+}
+
+Transfers run_transfers(uint32_t seed, uint32_t streamed, uint32_t capacity, uint32_t chunk)
+{
+  std::mt19937 random{seed};
+  Transfers result{};
+  trace = &result.pins;
+  pio_deinitialize_ex(0);
+  pio_initialize_ex(0);
+  pio_attach_streams_ex(0, streams.data());
+  const std::array<uint32_t, 14> instructions = {
+    0x80a0, 0x80a0, 0x8080, 0x80e0,         // pull block, noblock, ifempty
+    0x8020, 0x8020, 0x8000,                 // push block, noblock
+    0x6008, 0x6000, 0x6048, 0x4028, 0x4060, // out pins, out y, in x, in y
+    0xc001, 0x0040};                        // irq, jmp x--
+  for (uint32_t i = 0; i < 16; ++i)
+  {
+    uint32_t instruction = instructions[random() % instructions.size()];
+    instruction |= instruction == 0x0040 ? random() % 16 : 0;
+    instruction |= random() % 3 == 0 ? (random() % 6) << 8 : 0;
+    pio_write_memory_ex(0, instr_mem0 + 4 * i, instruction);
+  }
+  for (uint32_t sm = 0; sm < 4; ++sm)
+  {
+    const uint32_t join = random() % 4;
+    pio_write_memory_ex(0, 0x0c8 + sm * 0x18, (1 + random() % 3) << 16 | (random() % 2 * 0x80) << 8);
+    pio_write_memory_ex(0, sm0_execctrl + sm * 0x18, 15u << 12);
+    pio_write_memory_ex(0, 0x0d0 + sm * 0x18, (random() % 4) << 16 | (random() % 32) << 20 | (random() % 32) << 25 | (join == 3 ? 0 : join) << 30);
+    pio_write_memory_ex(0, sm0_pinctrl + sm * 0x18, 8u << 20 | (random() % 4));
+    pio_write_memory_ex(0, sm0_instr + sm * 0x18, random() % 16);
+  }
+  if (random() % 4 == 0)
+  {
+    pio_write_memory_ex(0, 0x12c, random() & 0xfff); // IRQ0_INTE
+  }
+  pio_write_memory_ex(0, ctrl, 0xf);
+
+  for (uint32_t left = 2000; left > 0;)
+  {
+    for (uint32_t sm = 0; sm < 4; ++sm)
+    {
+      auto &tx = streams[sm];
+      auto &rx = streams[4 + sm];
+      tx.count = (streamed >> sm & 1) != 0 ? capacity : 0;
+      rx.count = (streamed >> (4 + sm) & 1) != 0 ? capacity : 0;
+      tx.used = rx.used = 0;
+      for (uint32_t i = 0; i < tx.count; ++i)
+      {
+        tx.words[i] = word(sm, result.sent[sm] + i);
+      }
+      while (tx.count == 0 && (pio_signals_ex(0) >> (8 + sm) & 1) != 0)
+      {
+        pio_write_memory_ex(0, 0x010 + 4 * sm, word(sm, result.sent[sm]++));
+      }
+      while (rx.count == 0 && (pio_signals_ex(0) >> (12 + sm) & 1) != 0)
+      {
+        result.received[sm].push_back(pio_read_memory_ex(0, 0x020 + 4 * sm));
+      }
+    }
+    left -= pio_execute_ex(0, left < chunk ? left : chunk);
+    ++result.returns;
+    for (uint32_t sm = 0; sm < 4; ++sm)
+    {
+      auto &rx = streams[4 + sm];
+      result.sent[sm] += streams[sm].used;
+      result.received[sm].insert(result.received[sm].end(), rx.words.begin(), rx.words.begin() + rx.used);
+    }
+  }
+  for (uint32_t sm = 0; sm < 4; ++sm)
+  {
+    result.address = result.address << 8 | pio_read_memory_ex(0, 0x0d4 + sm * 0x18);
+    // Words that wait at the end are taken now by one of the ways and later by the other
+    while ((pio_signals_ex(0) >> (12 + sm) & 1) != 0)
+    {
+      result.received[sm].push_back(pio_read_memory_ex(0, 0x020 + 4 * sm));
+    }
+    while ((pio_signals_ex(0) >> (8 + sm) & 1) != 0)
+    {
+      pio_write_memory_ex(0, 0x010 + 4 * sm, word(sm, result.sent[sm]++));
+    }
+  }
+  pio_attach_streams_ex(0, nullptr);
+  return result;
+}
+
 } // namespace
 
 int main()
@@ -234,6 +346,27 @@ int main()
   expect(words > 1000, "random programs read the pins");
   expect(skipped_reports < reports, "changes of unwatched pins are not reported one by one");
   std::printf("random programs: %zu words, %zu reports, %zu when unwatched\n", words, reports, skipped_reports);
+
+  renode_external_attach__ActionUInt32UInt64UInt32UInt32UInt32UInt32__DrivePins(on_traced_drive);
+  std::size_t returns = 0;
+  std::size_t stream_returns = 0;
+  words = 0;
+  for (uint32_t seed = 0; seed < 3000; ++seed)
+  {
+    const Transfers one_by_one = run_transfers(seed, 0, 0, 1000);
+    returns += one_by_one.returns;
+    for (const auto sent : one_by_one.sent)
+    {
+      words += sent;
+    }
+    const Transfers streamed = run_transfers(seed, 0xff, 256, 1000);
+    stream_returns += streamed.returns;
+    expect(one_by_one == streamed, "streams do not change the simulation");
+    expect(one_by_one == run_transfers(seed, seed & 0xff, 1 + seed % 7, 100), "short streams of some FIFOs do not change it either");
+  }
+  std::printf("transfers: %zu words, %zu returns, %zu with streams\n", words, returns, stream_returns);
+  expect(words > 100000 && stream_returns < returns / 2, "streams save returns");
+  renode_external_attach__ActionUInt32UInt64UInt32UInt32UInt32UInt32__DrivePins(on_drive);
 
   // An unwatched pin is reported once, with its last level and both edges
   run_blink(1000);

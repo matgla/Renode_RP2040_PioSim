@@ -37,7 +37,7 @@ struct PioShared
     uint32_t level_mask, level;
     uint32_t enable_mask, enable;
     uint8_t irq_set, irq_clear;
-    bool fifo_moved;
+    uint8_t fifo_moved; // bits 0-3: a word left TX FIFO, bits 4-7: a word came to RX FIFO
   };
 
   std::array<uint16_t, 32> program{};

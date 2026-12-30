@@ -85,6 +85,11 @@ extern "C"
   {
     piosim::PioSimulator::get(id).set_unwatched_pins(unwatched, unconnected);
   }
+
+  void pio_attach_streams_ex(int id, void *streams)
+  {
+    piosim::PioSimulator::get(id).attach_streams(static_cast<piosim::PioSimulator::Stream *>(streams));
+  }
 }
 
 void renode_log(LogLevel level, std::string_view message)
