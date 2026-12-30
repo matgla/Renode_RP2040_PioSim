@@ -8,117 +8,200 @@
 
 #pragma once
 
+#include <array>
 #include <cstdint>
 
-#include <optional>
-#include <span>
-#include <string_view>
-#include <utility>
-
 #include "fifo.hpp"
-#include "pio_registers.hpp"
-#include "renode_log.hpp"
 
 namespace piosim
 {
 
+// What a state machine waits for. A waiting state machine is not executed until that changes.
+enum class Stall : uint8_t
+{
+  None,
+  Refill, // OUT with an empty OSR: the word was pulled, OUT itself runs in the next cycle
+  Tx,
+  Rx,
+  Pin,
+  Irq,
+  Forever, // a jump to itself that nothing inside the PIO can end
+};
+
+// State shared by the four state machines of a block
+struct PioShared
+{
+  // What the state machines did in the current cycle, applied after all of them were executed
+  struct Outputs
+  {
+    uint32_t level_mask, level;
+    uint32_t enable_mask, enable;
+    uint8_t irq_set, irq_clear;
+    bool fifo_moved;
+  };
+
+  std::array<uint16_t, 32> program{};
+  uint32_t inputs = 0; // after the input synchronizers
+  uint8_t irq = 0;
+  uint32_t fdebug = 0;
+  uint64_t cycle = 0;
+  Outputs outputs{};
+};
+
 class PioStatemachine
 {
 public:
-  PioStatemachine(int id, std::span<const uint16_t> program, std::span<bool> irqs);
-  ~PioStatemachine();
+  PioStatemachine(uint32_t id, PioShared &shared);
 
   void enable(bool enable);
   void restart();
   void clock_divider_restart();
 
-  bool step();
+  bool enabled() const
+  {
+    return enabled_;
+  }
 
-  const Fifo &tx_fifo() const;
-  const Fifo &rx_fifo() const;
+  bool active() const
+  {
+    return enabled_ && stall_ == Stall::None;
+  }
 
+  // Cycle of the next execution. Valid when active
+  uint64_t due_cycle() const
+  {
+    return due_ >> 8;
+  }
+
+  // Executes one instruction. Loops that only count down are advanced at once, but not past limit
+  void step(uint64_t limit);
+
+  // Something the state machine waits for has changed, it sees that in the given cycle
+  void wake(Stall reason, uint64_t cycle)
+  {
+    if (stall_ == reason)
+    {
+      resume(cycle);
+    }
+  }
+  void resume(uint64_t cycle);
+
+  const Fifo &tx_fifo() const
+  {
+    return tx_;
+  }
+  const Fifo &rx_fifo() const
+  {
+    return rx_;
+  }
   void push_tx(uint32_t data);
   uint32_t pop_rx();
 
-  uint32_t clock_divider_register() const;
-  void clock_divider_register(uint32_t data);
+  // FDEBUG stall flags are set again as long as the stall lasts
+  uint32_t stall_flags() const;
 
+  uint32_t clock_divider_register() const
+  {
+    return clkdiv_;
+  }
+  void clock_divider_register(uint32_t data);
   uint32_t exec_control_register() const;
   void exec_control_register(uint32_t data);
-
-  uint32_t shift_control_register() const;
+  uint32_t shift_control_register() const
+  {
+    return shiftctrl_;
+  }
   void shift_control_register(uint32_t data);
-
-  uint32_t pin_control_register() const;
+  uint32_t pin_control_register() const
+  {
+    return pinctrl_;
+  }
   void pin_control_register(uint32_t data);
 
-  uint8_t program_counter() const;
+  uint8_t program_counter() const
+  {
+    return pc_;
+  }
   uint16_t current_instruction() const;
+
+  // Executes an instruction written to SMx_INSTR, also when the state machine is stopped
   void execute_immediately(uint16_t instruction);
 
 private:
-  inline void log(LogLevel level, const std::string_view &data) const;
-  inline bool run_step();
+  Stall execute(uint16_t instruction);
+  Stall execute_in(uint32_t source, uint32_t bits);
+  Stall execute_out(uint32_t destination, uint32_t bits);
+  Stall execute_push(bool if_full, bool block);
+  Stall execute_pull(bool if_empty, bool block);
+  Stall execute_mov(uint32_t destination, uint32_t operation, uint32_t source);
+  Stall execute_irq(uint32_t operation, uint32_t index);
+  void side_set(uint32_t field);
 
-  inline bool process_delay();
-  inline void schedule_delay(uint16_t delay);
+  void jump(uint32_t address);
+  void advance();
+  void out_pins(uint32_t value);
+  void write_levels(uint32_t value, uint32_t base, uint32_t count);
+  void write_enables(uint32_t value, uint32_t base, uint32_t count);
+  void push_isr();
+  void refill_osr();
+  uint32_t read_pins() const;
+  uint32_t irq_index(uint32_t index) const;
+  uint64_t ticks_left(uint64_t cycle) const;
+  void align(uint64_t cycle);
+  void stopped_step();
 
-  inline void increment_program_counter();
+  const uint32_t id_;
+  PioShared &shared_;
 
-  inline void process_sideset(uint16_t data);
-  inline bool jump_condition(uint8_t condition);
-  inline bool process_jump(uint16_t data);
-  inline bool process_wait(uint16_t data);
-  inline bool process_in(uint16_t data);
-  inline bool process_out(uint16_t data);
-  inline bool process_pushpull(uint16_t data);
-  inline bool process_push(uint16_t data);
-  inline bool process_pull(uint16_t data);
-  inline bool process_mov(uint16_t data);
-  inline bool process_irq(uint16_t data);
-  inline bool process_set(uint16_t data);
+  // Time in 1/256 of a cycle, like the clock divider
+  uint64_t due_ = 0;
+  uint64_t divider_ = 256;
+  uint64_t period_ = 256; // distance between the moments at which a waiting state machine looks again
+  uint64_t frozen_ticks_ = 0;
 
-  inline bool push_isr();
-  inline void load_osr(uint32_t value);
-  inline bool load_osr();
-  inline bool write_isr(uint32_t bits, uint32_t data);
-  inline uint32_t read_osr(uint32_t bits);
+  bool enabled_ = false;
+  Stall stall_ = Stall::None;
+  bool jumped_ = false;
 
-  inline uint32_t get_from_source(uint32_t source);
+  uint8_t pc_ = 0;
+  int32_t pending_ = -1;      // instruction from SMx_INSTR, OUT EXEC or MOV EXEC, runs before the program
+  int32_t next_pending_ = -1;
+  int8_t irq_wait_ = -1;      // flag set by IRQ WAIT that has to be cleared
+  bool irq_wait_left_ = false;    // SMx_INSTR moved the program away from that IRQ WAIT
+  bool irq_wait_passes_ = false;  // see execute_irq
+  bool irq_wait_pending_ = false; // that IRQ WAIT is the pending instruction, not one of the program
 
-  int id_;
-
-  bool enabled_;
-  double clock_divider_;
-  bool stalled_;
-  bool sideset_done_;
-  bool ignore_delay_;
-
-  uint8_t program_counter_;
-  std::optional<uint8_t> wait_for_irq_;
-  std::span<const uint16_t> program_;
-  std::span<bool> irqs_;
-
-  uint32_t x_;
-  uint32_t y_;
-  uint32_t osr_;
-  uint32_t isr_;
-  uint32_t osr_counter_;
-  uint32_t isr_counter_;
-
-  uint64_t delay_counter_;
-  uint64_t delay_;
-  uint64_t dividerCounter_;
+  uint32_t x_ = 0;
+  uint32_t y_ = 0;
+  uint32_t osr_ = 0;
+  uint32_t isr_ = 0;
+  uint32_t osr_count_ = 32;
+  uint32_t isr_count_ = 0;
 
   Fifo tx_;
   Fifo rx_;
 
-  SMClockDividerInternal clock_divider_register_;
-  SMExecControlInternal exec_control_register_;
-  SMShiftControlInternal shift_control_register_;
-  SMPinControlInternal pin_control_register_;
+  uint32_t clkdiv_ = 0;
+  uint32_t execctrl_ = 0;
+  uint32_t shiftctrl_ = 0;
+  uint32_t pinctrl_ = 0;
 
-  uint16_t current_instruction_;
+  // Decoded registers
+  uint32_t wrap_top_ = 0;
+  uint32_t wrap_bottom_ = 0;
+  uint32_t push_threshold_ = 32;
+  uint32_t pull_threshold_ = 32;
+  bool autopush_ = false;
+  bool autopull_ = false;
+  bool in_right_ = true;
+  bool out_right_ = true;
+  uint32_t in_base_ = 0;
+  uint32_t out_base_ = 0;
+  uint32_t out_count_ = 0;
+  uint32_t set_base_ = 0;
+  uint32_t set_count_ = 0;
+  uint32_t side_base_ = 0;
+  uint32_t side_count_ = 0; // with the enable bit
 };
 
 } // namespace piosim

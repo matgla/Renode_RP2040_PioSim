@@ -18,5 +18,9 @@ extern "C"
   uint32_t pio_read_memory_ex(int id, uint32_t address);
   void pio_write_memory_ex(int id, uint32_t address, uint32_t value);
   void pio_reset_ex(int id);
+  void pio_set_inputs_ex(int id, uint32_t levels, uint32_t mask);
+  uint32_t pio_signals_ex(int id);
+  uint64_t pio_cycle_ex(int id);
+  void pio_report_all_writes_ex(int id, uint32_t enable);
 
 } // extern "C"

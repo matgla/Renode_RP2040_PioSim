@@ -6,16 +6,54 @@
  * Distributed under the terms of the MIT License.
  */
 #include "pio.hpp"
+#include "gpio.hpp"
 #include "renode_log.hpp"
 
-#include <bitset>
+#include <algorithm>
 #include <format>
-#include <functional>
-#include <span>
+#include <limits>
 #include <stdexcept>
 
 namespace piosim
 {
+
+namespace
+{
+
+constexpr uint32_t sm_stride = 0x18;
+constexpr uint64_t synchronizer_latency = 2;
+
+enum Address : uint32_t
+{
+  CTRL = 0x000,
+  FSTAT = 0x004,
+  FDEBUG = 0x008,
+  FLEVEL = 0x00c,
+  TXF0 = 0x010,
+  RXF0 = 0x020,
+  IRQ = 0x030,
+  IRQ_FORCE = 0x034,
+  INPUT_SYNC_BYPASS = 0x038,
+  DBG_PADOUT = 0x03c,
+  DBG_PADOE = 0x040,
+  DBG_CFGINFO = 0x044,
+  INSTR_MEM0 = 0x048,
+  SM0_CLKDIV = 0x0c8,
+  SM0_EXECCTRL = 0x0cc,
+  SM0_SHIFTCTRL = 0x0d0,
+  SM0_ADDR = 0x0d4,
+  SM0_INSTR = 0x0d8,
+  SM0_PINCTRL = 0x0dc,
+  INTR = 0x128,
+  IRQ0_INTE = 0x12c,
+  IRQ0_INTF = 0x130,
+  IRQ0_INTS = 0x134,
+  IRQ1_INTE = 0x138,
+  IRQ1_INTF = 0x13c,
+  IRQ1_INTS = 0x140,
+};
+
+} // namespace
 
 std::unique_ptr<PioSimulator> &PioSimulator::slot(int id)
 {
@@ -40,31 +78,21 @@ PioSimulator &PioSimulator::get(int id)
 
 void PioSimulator::init(int id)
 {
-  slot(id) = std::unique_ptr<PioSimulator>(new PioSimulator());
+  slot(id) = std::unique_ptr<PioSimulator>(new PioSimulator(static_cast<uint32_t>(id), 0));
 }
 
 void PioSimulator::reset(int id)
 {
+  // Cycles are counted from the start of the emulation, a reset does not turn the time back
   if (slot(id) != nullptr)
   {
-    init(id);
+    slot(id) = std::unique_ptr<PioSimulator>(new PioSimulator(static_cast<uint32_t>(id), slot(id)->cycle()));
   }
 }
 
 void PioSimulator::close(int id)
 {
-  auto &instance = slot(id);
-  if (instance == nullptr)
-  {
-    return;
-  }
-
-  for (auto &sm : instance->sm_)
-  {
-    sm.enable(false);
-  }
-
-  instance.reset();
+  slot(id).reset();
 }
 
 bool PioSimulator::is_open(int id)
@@ -72,154 +100,89 @@ bool PioSimulator::is_open(int id)
   return slot(id) != nullptr;
 }
 
-PioSimulator::PioSimulator()
-  : program_{}
-  , irqs_{}
-  , actions_{}
-  , control_{.reg =
-               {
-                 .sm_enable = 0,
-                 .sm_restart = 0,
-                 .clkdiv_restart = 0,
-                 ._reserved = 0,
-               }}
+PioSimulator::PioSimulator(uint32_t id, uint64_t cycle)
+  : id_{id}
+  , shared_{}
   , sm_{
-      PioStatemachine{0, program_, irqs_},
-      PioStatemachine{1, program_, irqs_},
-      PioStatemachine{2, program_, irqs_},
-      PioStatemachine{3, program_, irqs_},
+      PioStatemachine{0, shared_},
+      PioStatemachine{1, shared_},
+      PioStatemachine{2, shared_},
+      PioStatemachine{3, shared_},
     }
 {
-  actions_[Address::CTRL] = {
-    .read = std::bind(&PioSimulator::read_control, this),
-    .write = std::bind(&PioSimulator::write_control, this, std::placeholders::_1),
-  };
-
-  actions_[Address::FSTAT] = {
-    .read = std::bind(&PioSimulator::read_fstat, this),
-    .write = nullptr,
-  };
-
-  actions_[Address::FLEVEL] = {
-    .read = std::bind(&PioSimulator::read_flevel, this),
-    .write = nullptr,
-  };
-
-  for (uint32_t i = 0; i < sm_.size(); ++i)
-  {
-    actions_[Address::TXF0 + i * 4] = {
-      .read = nullptr,
-      .write =
-        [this, i](uint32_t data) {
-          sm_[i].push_tx(data);
-        },
-    };
-
-    actions_[Address::RXF0 + i * 4] = {
-      .read =
-        [this, i]() {
-          return sm_[i].pop_rx();
-        },
-      .write = nullptr,
-    };
-  }
-
-  for (uint32_t i = 0; i < 32; ++i)
-  {
-    actions_[Address::INSTR_MEM0 + i * 4] = {
-      .read = nullptr,
-      .write =
-        [this, i](uint32_t data) {
-          program_[i] = static_cast<uint16_t>(data);
-        },
-    };
-  }
-
-  for (uint32_t i = 0; i < sm_.size(); ++i)
-  {
-    actions_[Address::SM0_CLKDIV + i * 0x18] = {
-      .read =
-        [&sm = sm_[i]] {
-          return sm.clock_divider_register();
-        },
-      .write =
-        [&sm = sm_[i]](uint32_t data) {
-          sm.clock_divider_register(data);
-        },
-    };
-
-    actions_[Address::SM0_EXECCTRL + i * 0x18] = {
-      .read =
-        [&sm = sm_[i]] {
-          return sm.exec_control_register();
-        },
-      .write =
-        [&sm = sm_[i]](uint32_t value) {
-          sm.exec_control_register(value);
-        },
-    };
-
-    actions_[Address::SM0_SHIFTCTRL + i * 0x18] = {
-      .read =
-        [&sm = sm_[i]] {
-          return sm.shift_control_register();
-        },
-      .write =
-        [&sm = sm_[i]](uint32_t value) {
-          sm.shift_control_register(value);
-        },
-    };
-
-    actions_[Address::SM0_SHIFTCTRL + i * 0x18] = {
-      .read =
-        [&sm = sm_[i]] {
-          return sm.shift_control_register();
-        },
-      .write =
-        [&sm = sm_[i]](uint32_t value) {
-          sm.shift_control_register(value);
-        },
-    };
-
-    actions_[Address::SM0_ADDR + i * 0x18] = {
-      .read =
-        [&sm = sm_[i]] {
-          return sm.program_counter();
-        },
-      .write = nullptr,
-    };
-
-    actions_[Address::SM0_INSTR + i * 0x18] = {
-      .read =
-        [&sm = sm_[i]] {
-          return sm.current_instruction();
-        },
-      .write =
-        [&sm = sm_[i]](uint32_t value) {
-          sm.execute_immediately(static_cast<uint16_t>(value));
-        },
-    };
-
-    actions_[Address::SM0_PINCTRL + i * 0x18] = {
-      .read =
-        [&sm = sm_[i]] {
-          return sm.pin_control_register();
-        },
-      .write =
-        [&sm = sm_[i]](uint32_t value) {
-          sm.pin_control_register(value);
-        },
-    };
-  }
-
+  shared_.cycle = cycle;
   renode_log(LogLevel::Debug, "Created PIOSIM emulator");
 }
 
+// ---- Registers ----
+
 void PioSimulator::write_memory(uint32_t address, uint32_t value)
 {
-  if (actions_.contains(address) && actions_.at(address).write)
+  run_forced();
+  if (address >= Address::TXF0 && address < Address::RXF0)
   {
-    actions_.at(address).write(value);
+    sm_[(address - Address::TXF0) / 4].push_tx(value);
+    return;
+  }
+  if (address >= Address::INSTR_MEM0 && address < Address::SM0_CLKDIV)
+  {
+    shared_.program[(address - Address::INSTR_MEM0) / 4] = static_cast<uint16_t>(value);
+    for (auto &sm : sm_)
+    {
+      sm.resume(shared_.cycle);
+    }
+    return;
+  }
+  if (address >= Address::SM0_CLKDIV && address < Address::INTR)
+  {
+    const uint32_t index = (address - Address::SM0_CLKDIV) / sm_stride;
+    auto &sm = sm_[index];
+    switch (address - index * sm_stride)
+    {
+    case Address::SM0_CLKDIV:
+      sm.clock_divider_register(value);
+      return;
+    case Address::SM0_EXECCTRL:
+      sm.exec_control_register(value);
+      return;
+    case Address::SM0_SHIFTCTRL:
+      sm.shift_control_register(value);
+      return;
+    case Address::SM0_INSTR:
+      forced_[index] = static_cast<uint16_t>(value);
+      any_forced_ = true;
+      return;
+    case Address::SM0_PINCTRL:
+      sm.pin_control_register(value);
+      return;
+    }
+  }
+  switch (address)
+  {
+  case Address::CTRL:
+    write_control(value);
+    return;
+  case Address::FDEBUG:
+    shared_.fdebug &= ~value;
+    return;
+  case Address::IRQ:
+    shared_.irq &= static_cast<uint8_t>(~value);
+    wake_all(Stall::Irq, shared_.cycle);
+    return;
+  case Address::IRQ_FORCE:
+    shared_.irq |= static_cast<uint8_t>(value);
+    wake_all(Stall::Irq, shared_.cycle);
+    return;
+  case Address::INPUT_SYNC_BYPASS:
+    sync_bypass_ = value;
+    return;
+  case Address::IRQ0_INTE:
+  case Address::IRQ1_INTE:
+    irq_enable_[address == Address::IRQ1_INTE] = value & 0xfff;
+    return;
+  case Address::IRQ0_INTF:
+  case Address::IRQ1_INTF:
+    irq_force_[address == Address::IRQ1_INTF] = value & 0xfff;
     return;
   }
 
@@ -228,73 +191,125 @@ void PioSimulator::write_memory(uint32_t address, uint32_t value)
     std::format("unhandled write at: 0x{:x}, value: 0x{:x}", address, value));
 }
 
-uint32_t PioSimulator::read_memory(uint32_t address) const
+uint32_t PioSimulator::read_memory(uint32_t address)
 {
-  if (actions_.contains(address) && actions_.at(address).read)
+  if (any_forced_)
   {
-    return actions_.at(address).read();
+    // The bus read right after a write to SMx_INSTR still sees the state from before that instruction. The SDK depends on
+    // it: pio_sm_drain_tx_fifo has to execute one more instruction after the FIFO got empty
+    const uint32_t fstat = read_fstat();
+    run_forced();
+    if (address == Address::FSTAT)
+    {
+      return fstat;
+    }
+  }
+
+  if (address >= Address::RXF0 && address < Address::IRQ)
+  {
+    return sm_[(address - Address::RXF0) / 4].pop_rx();
+  }
+  if (address >= Address::SM0_CLKDIV && address < Address::INTR)
+  {
+    const uint32_t index = (address - Address::SM0_CLKDIV) / sm_stride;
+    const auto &sm = sm_[index];
+    switch (address - index * sm_stride)
+    {
+    case Address::SM0_CLKDIV:
+      return sm.clock_divider_register();
+    case Address::SM0_EXECCTRL:
+      return sm.exec_control_register();
+    case Address::SM0_SHIFTCTRL:
+      return sm.shift_control_register();
+    case Address::SM0_ADDR:
+      return sm.program_counter();
+    case Address::SM0_INSTR:
+      return sm.current_instruction();
+    case Address::SM0_PINCTRL:
+      return sm.pin_control_register();
+    }
+  }
+  switch (address)
+  {
+  case Address::CTRL:
+    return read_control();
+  case Address::FSTAT:
+    return read_fstat();
+  case Address::FDEBUG:
+    for (const auto &sm : sm_)
+    {
+      shared_.fdebug |= sm.stall_flags();
+    }
+    return shared_.fdebug;
+  case Address::FLEVEL:
+    return read_flevel();
+  case Address::IRQ:
+    return shared_.irq;
+  case Address::INPUT_SYNC_BYPASS:
+    return sync_bypass_;
+  case Address::DBG_PADOUT:
+    return pad_out_;
+  case Address::DBG_PADOE:
+    return pad_enable_;
+  case Address::DBG_CFGINFO:
+    return 32u << 16 | 4u << 8 | 4u;
+  case Address::INTR:
+    return raw_interrupts();
+  case Address::IRQ0_INTE:
+    return irq_enable_[0];
+  case Address::IRQ0_INTF:
+    return irq_force_[0];
+  case Address::IRQ0_INTS:
+    return (raw_interrupts() & irq_enable_[0]) | irq_force_[0];
+  case Address::IRQ1_INTE:
+    return irq_enable_[1];
+  case Address::IRQ1_INTF:
+    return irq_force_[1];
+  case Address::IRQ1_INTS:
+    return (raw_interrupts() & irq_enable_[1]) | irq_force_[1];
   }
 
   renode_log(LogLevel::Warning, std::format("unhandled read from: 0x{:x}", address));
   return 0;
 }
 
-uint32_t PioSimulator::execute(uint32_t steps)
-{
-  bool break_in_next = false;
-  for (uint32_t i = 0; i < steps; ++i)
-  {
-    for (auto &sm : sm_)
-    {
-      if (!sm.step())
-      {
-        break_in_next = true;
-      }
-    }
-
-    if (break_in_next)
-    {
-      return steps;
-      // return i + 1;
-    }
-  }
-
-  return steps;
-}
-
 uint32_t PioSimulator::read_control() const
 {
-  return control_.value;
+  uint32_t r = 0;
+  for (uint32_t i = 0; i < sm_.size(); ++i)
+  {
+    r |= static_cast<uint32_t>(sm_[i].enabled()) << i;
+  }
+  return r;
 }
 
 void PioSimulator::write_control(uint32_t value)
 {
-  control_.value = value;
-  const std::bitset<4> enable{control_.reg.sm_enable};
-  const std::bitset<4> restart{control_.reg.sm_restart};
-  const std::bitset<4> clkdiv_restart{control_.reg.clkdiv_restart};
   for (uint32_t i = 0; i < sm_.size(); ++i)
   {
-    sm_[i].enable(enable.test(i));
-    if (restart.test(i))
+    if ((value >> (4 + i) & 1) != 0)
+    {
       sm_[i].restart();
-    if (clkdiv_restart.test(i))
+    }
+    if ((value >> (8 + i) & 1) != 0)
+    {
       sm_[i].clock_divider_restart();
+    }
+    sm_[i].enable((value >> i & 1) != 0);
   }
 }
 
 uint32_t PioSimulator::read_fstat() const
 {
-  Register<Fstat> fstat{};
-
+  uint32_t r = 0;
   for (uint32_t i = 0; i < sm_.size(); ++i)
   {
-    fstat.reg.rx_full |= (sm_[i].rx_fifo().full() << i);
-    fstat.reg.rx_empty |= (sm_[i].rx_fifo().empty() << i);
-    fstat.reg.tx_full |= (sm_[i].tx_fifo().full() << i);
-    fstat.reg.tx_empty |= (sm_[i].tx_fifo().empty() << i);
+    r |= static_cast<uint32_t>(sm_[i].rx_fifo().full()) << i;
+    r |= static_cast<uint32_t>(sm_[i].rx_fifo().empty()) << (8 + i);
+    r |= static_cast<uint32_t>(sm_[i].tx_fifo().full()) << (16 + i);
+    r |= static_cast<uint32_t>(sm_[i].tx_fifo().empty()) << (24 + i);
   }
-  return fstat.value;
+  return r;
 }
 
 uint32_t PioSimulator::read_flevel() const
@@ -302,11 +317,184 @@ uint32_t PioSimulator::read_flevel() const
   uint32_t r = 0;
   for (uint32_t i = 0; i < sm_.size(); ++i)
   {
-    r |= (sm_[i].tx_fifo().size() << (i * 8));
-    r |= (sm_[i].rx_fifo().size() << (i * 8 + 4));
+    r |= static_cast<uint32_t>(sm_[i].tx_fifo().size()) << (i * 8);
+    r |= static_cast<uint32_t>(sm_[i].rx_fifo().size()) << (i * 8 + 4);
+  }
+  return r;
+}
+
+uint32_t PioSimulator::raw_interrupts() const
+{
+  const uint32_t fstat = read_fstat();
+  const uint32_t rx_not_empty = ~(fstat >> 8) & 0xf;
+  const uint32_t tx_not_full = ~(fstat >> 16) & 0xf;
+  return rx_not_empty | tx_not_full << 4 | (shared_.irq & 0xfu) << 8;
+}
+
+uint32_t PioSimulator::signals() const
+{
+  const uint32_t raw = raw_interrupts();
+  const uint32_t irq0 = ((raw & irq_enable_[0]) | irq_force_[0]) != 0;
+  const uint32_t irq1 = ((raw & irq_enable_[1]) | irq_force_[1]) != 0;
+  return irq0 | irq1 << 1 | (raw >> 4 & 0xf) << 8 | (raw & 0xf) << 12;
+}
+
+// ---- Execution ----
+
+// Instructions written to SMx_INSTR
+void PioSimulator::run_forced()
+{
+  if (!any_forced_)
+  {
+    return;
+  }
+  any_forced_ = false;
+  for (uint32_t i = 0; i < sm_.size(); ++i)
+  {
+    if (forced_[i] >= 0)
+    {
+      begin_cycle();
+      sm_[i].execute_immediately(static_cast<uint16_t>(forced_[i]));
+      forced_[i] = -1;
+      finish_cycle();
+    }
+  }
+}
+
+uint32_t PioSimulator::execute(uint32_t cycles)
+{
+  const uint64_t start = shared_.cycle;
+  const uint64_t target = start + cycles;
+
+  run_forced();
+  take_input_changes(synchronizer_latency);
+
+  while (true)
+  {
+    uint64_t next = std::numeric_limits<uint64_t>::max();
+    for (const auto &sm : sm_)
+    {
+      if (sm.active())
+      {
+        next = std::min(next, sm.due_cycle());
+      }
+    }
+
+    for (auto *queue : {&bypassed_, &synchronized_})
+    {
+      if (!queue->empty() && queue->front().cycle <= next)
+      {
+        next = queue->front().cycle;
+      }
+    }
+    if (next >= target)
+    {
+      break;
+    }
+    shared_.cycle = std::max(shared_.cycle, next);
+
+    bool inputs_changed = false;
+    for (auto *queue : {&bypassed_, &synchronized_})
+    {
+      while (!queue->empty() && queue->front().cycle <= shared_.cycle)
+      {
+        const auto &change = queue->front();
+        shared_.inputs = (shared_.inputs & ~change.mask) | (change.levels & change.mask);
+        queue->pop_front();
+        inputs_changed = true;
+      }
+    }
+    if (inputs_changed)
+    {
+      wake_all(Stall::Pin, shared_.cycle);
+    }
+
+    begin_cycle();
+    for (auto &sm : sm_)
+    {
+      if (sm.active() && sm.due_cycle() <= shared_.cycle)
+      {
+        sm.step(target << 8);
+      }
+    }
+    if (finish_cycle())
+    {
+      ++shared_.cycle;
+      return static_cast<uint32_t>(shared_.cycle - start);
+    }
   }
 
-  return r;
+  shared_.cycle = target;
+  return cycles;
+}
+
+void PioSimulator::begin_cycle()
+{
+  shared_.outputs = {};
+}
+
+// Applies what the state machines did. Returns true when the FIFO levels or interrupt flags changed
+bool PioSimulator::finish_cycle()
+{
+  const auto o = shared_.outputs;
+  if ((o.irq_set | o.irq_clear) != 0)
+  {
+    shared_.irq = static_cast<uint8_t>((shared_.irq & ~o.irq_clear) | o.irq_set);
+    wake_all(Stall::Irq, shared_.cycle + 1);
+  }
+
+  if ((o.level_mask | o.enable_mask) != 0)
+  {
+    const uint32_t out = (pad_out_ & ~o.level_mask) | (o.level & o.level_mask);
+    const uint32_t enable = (pad_enable_ & ~o.enable_mask) | (o.enable & o.enable_mask);
+    if (report_all_writes_ || out != pad_out_ || enable != pad_enable_)
+    {
+      pad_out_ = out;
+      pad_enable_ = enable;
+      renode_drive_pins(id_, shared_.cycle, out, enable);
+      // The pads follow in the next cycle, then the synchronizers
+      take_input_changes(1 + synchronizer_latency);
+    }
+  }
+  return o.fifo_moved || (o.irq_set | o.irq_clear) != 0;
+}
+
+void PioSimulator::wake_all(Stall reason, uint64_t cycle)
+{
+  for (auto &sm : sm_)
+  {
+    sm.wake(reason, cycle);
+  }
+}
+
+void PioSimulator::set_inputs(uint32_t levels, uint32_t mask)
+{
+  const std::lock_guard lock{new_inputs_mutex_};
+  new_inputs_.push_back({.cycle = 0, .levels = levels, .mask = mask});
+  has_new_inputs_.store(true, std::memory_order_release);
+}
+
+void PioSimulator::take_input_changes(uint64_t latency)
+{
+  if (!has_new_inputs_.load(std::memory_order_acquire))
+  {
+    return;
+  }
+  const std::lock_guard lock{new_inputs_mutex_};
+  for (const auto &change : new_inputs_)
+  {
+    const uint32_t direct = change.mask & sync_bypass_;
+    if (direct != 0)
+    {
+      bypassed_.push_back({shared_.cycle + latency - synchronizer_latency, change.levels, direct});
+    }
+    if ((change.mask & ~sync_bypass_) != 0)
+    {
+      synchronized_.push_back({shared_.cycle + latency, change.levels, change.mask & ~sync_bypass_});
+    }
+  }
+  new_inputs_.clear();
+  has_new_inputs_.store(false, std::memory_order_relaxed);
 }
 
 std::array<std::unique_ptr<PioSimulator>, PioSimulator::max_instances> PioSimulator::self_ = {};

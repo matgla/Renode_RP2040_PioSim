@@ -8,19 +8,16 @@
 
 #include "pio_renode_glue.hpp"
 
+#include "gpio.hpp"
 #include "renode_log.hpp"
 
 #include "pio.hpp"
 
-#include <iostream>
-
 extern "C"
 {
   void (*log_as_cpu)(int, const char *);
-  void (*gpio_set_pindir_bitset)(uint32_t, uint32_t);
-  void (*gpio_set_pin_bitset)(uint32_t, uint32_t);
-  int (*gpio_get_pin_state)(uint32_t);
-  uint32_t (*gpio_get_pin_bitmap)();
+  // Renode loads one copy of the library for all PIO blocks, so the callback has to tell which block it is about
+  void (*drive_pins)(uint32_t, uint64_t, uint32_t, uint32_t);
 
   void renode_external_attach__ActionInt32String__LogAsCpu(
     void (*callback)(int, const char *))
@@ -28,27 +25,10 @@ extern "C"
     log_as_cpu = callback;
   }
 
-  void renode_external_attach__ActionUInt32UInt32__GpioPinWriteBitset(
-    void (*callback)(uint32_t, uint32_t))
+  void renode_external_attach__ActionUInt32UInt64UInt32UInt32__DrivePins(
+    void (*callback)(uint32_t, uint64_t, uint32_t, uint32_t))
   {
-    gpio_set_pin_bitset = callback;
-  }
-
-  void renode_external_attach__ActionUInt32UInt32__GpioPindirWriteBitset(
-    void (*callback)(uint32_t, uint32_t))
-  {
-    gpio_set_pindir_bitset = callback;
-  }
-
-  void renode_external_attach__FuncInt32UInt32__GpioGetPinState(
-    int (*callback)(uint32_t))
-  {
-    gpio_get_pin_state = callback;
-  }
-
-  void renode_external_attach__FuncUInt32__GetGpioPinBitmap(uint32_t (*callback)())
-  {
-    gpio_get_pin_bitmap = callback;
+    drive_pins = callback;
   }
 
   void pio_initialize_ex(int id)
@@ -80,6 +60,26 @@ extern "C"
   {
     piosim::PioSimulator::get(id).write_memory(address, value);
   }
+
+  void pio_set_inputs_ex(int id, uint32_t levels, uint32_t mask)
+  {
+    piosim::PioSimulator::get(id).set_inputs(levels, mask);
+  }
+
+  uint32_t pio_signals_ex(int id)
+  {
+    return piosim::PioSimulator::get(id).signals();
+  }
+
+  uint64_t pio_cycle_ex(int id)
+  {
+    return piosim::PioSimulator::get(id).cycle();
+  }
+
+  void pio_report_all_writes_ex(int id, uint32_t enable)
+  {
+    piosim::PioSimulator::get(id).report_all_writes(enable != 0);
+  }
 }
 
 void renode_log(LogLevel level, std::string_view message)
@@ -90,30 +90,11 @@ void renode_log(LogLevel level, std::string_view message)
   }
 }
 
-// Callbacks are attached by Renode when the PIO CPU is created; until then pin accesses are no-ops
-void renode_gpio_set_pindir_bitset(uint32_t bitset, uint32_t bitmap)
+// The callback is attached by Renode when the PIO CPU is created; until then pin changes go nowhere
+void renode_drive_pins(uint32_t id, uint64_t cycle, uint32_t levels, uint32_t enables)
 {
-  if (gpio_set_pindir_bitset != nullptr)
+  if (drive_pins != nullptr)
   {
-    gpio_set_pindir_bitset(bitset, bitmap);
+    drive_pins(id, cycle, levels, enables);
   }
 }
-
-void renode_gpio_set_pin_bitset(uint32_t bitset, uint32_t bitmap)
-{
-  if (gpio_set_pin_bitset != nullptr)
-  {
-    gpio_set_pin_bitset(bitset, bitmap);
-  }
-}
-
-bool renode_gpio_get_pin_state(uint32_t pin)
-{
-  return gpio_get_pin_state != nullptr && gpio_get_pin_state(pin) == 1;
-}
-
-uint32_t renode_gpio_get_pin_bitmap()
-{
-  return gpio_get_pin_bitmap != nullptr ? gpio_get_pin_bitmap() : 0;
-}
-

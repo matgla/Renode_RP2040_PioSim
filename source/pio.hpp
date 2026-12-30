@@ -9,14 +9,20 @@
 #pragma once
 
 #include <array>
+#include <atomic>
 #include <cstdint>
-#include <map>
+#include <deque>
 #include <memory>
+#include <mutex>
+#include <vector>
 
-#include "pio_registers.hpp"
 #include "pio_statemachine.hpp"
+
 namespace piosim
 {
+
+// The block is simulated from event to event: cycles in which no state machine executes anything are skipped.
+// Every pin change is reported with the number of the cycle in which it happens.
 class PioSimulator
 {
 public:
@@ -30,44 +36,75 @@ public:
   static constexpr std::size_t max_instances = 4;
 
   void write_memory(uint32_t address, uint32_t value);
-  uint32_t read_memory(uint32_t address) const;
-  uint32_t execute(uint32_t steps);
+  uint32_t read_memory(uint32_t address);
+
+  // Returns the number of simulated cycles. It is lower than cycles when the FIFO levels or the interrupt lines changed,
+  // so that the caller can serve DMA requests and interrupts in the right cycle and then continue
+  uint32_t execute(uint32_t cycles);
+
+  // Input pins after a change. May be called from any thread, also from the callback that reports a pin change
+  void set_inputs(uint32_t levels, uint32_t mask);
+
+  // Bits 0-1: interrupt lines, bits 8-11: TX requests, bits 12-15: RX requests
+  uint32_t signals() const;
+
+  uint64_t cycle() const
+  {
+    return shared_.cycle;
+  }
+
+  // Report also writes that do not change any pin
+  void report_all_writes(bool enable)
+  {
+    report_all_writes_ = enable;
+  }
 
 private:
-  PioSimulator();
-
-  uint32_t read_control() const;
-  void write_control(uint32_t value);
-  uint32_t read_fstat() const;
-  uint32_t read_flevel() const;
-
-  enum Address : uint32_t
+  struct InputChange
   {
-    CTRL = 0x000,
-    FSTAT = 0x004,
-    FLEVEL = 0x00c,
-    TXF0 = 0x010,
-    RXF0 = 0x020,
-    INSTR_MEM0 = 0x048,
-    SM0_CLKDIV = 0x0c8,
-    SM0_EXECCTRL = 0x0cc,
-    SM0_SHIFTCTRL = 0x0d0,
-    SM0_ADDR = 0x0d4,
-    SM0_INSTR = 0x0d8,
-    SM0_PINCTRL = 0x0dc
+    uint64_t cycle;
+    uint32_t levels;
+    uint32_t mask;
   };
 
-  std::array<uint16_t, 32> program_;
-  std::array<bool, 8> irqs_;
-  std::map<uint32_t, RegisterHolder> actions_;
-  Register<Control> control_;
+  PioSimulator(uint32_t id, uint64_t cycle);
 
+  void write_control(uint32_t value);
+  void run_forced();
+  uint32_t read_control() const;
+  uint32_t read_fstat() const;
+  uint32_t read_flevel() const;
+  uint32_t raw_interrupts() const;
+
+  void begin_cycle();
+  bool finish_cycle();
+  void take_input_changes(uint64_t latency);
+  void wake_all(Stall reason, uint64_t cycle);
+
+  const uint32_t id_;
+  PioShared shared_;
   std::array<PioStatemachine, 4> sm_;
+
+  uint32_t pad_out_ = 0;
+  uint32_t pad_enable_ = 0;
+  uint32_t sync_bypass_ = 0;
+  std::array<uint32_t, 2> irq_enable_{};
+  std::array<uint32_t, 2> irq_force_{};
+  std::array<int32_t, 4> forced_ = {-1, -1, -1, -1};
+  bool any_forced_ = false;
+  bool report_all_writes_ = false;
+
+  // Changes that already reached the synchronizers, ordered by the cycle in which they become visible.
+  // Pins with a bypassed synchronizer do not wait for the others
+  std::deque<InputChange> synchronized_;
+  std::deque<InputChange> bypassed_;
+
+  std::mutex new_inputs_mutex_;
+  std::vector<InputChange> new_inputs_;
+  std::atomic<bool> has_new_inputs_ = false;
 
   static std::unique_ptr<PioSimulator> &slot(int id);
 
-  // program is read-only for statemachine, no need to synchronize thread
-  //
   // Fixed slots instead of a map: PIO blocks run on different Renode threads, so looking up one id must never race with
   // creating another (a map insertion rebalances the tree under a concurrent lookup).
   static std::array<std::unique_ptr<PioSimulator>, max_instances> self_;
