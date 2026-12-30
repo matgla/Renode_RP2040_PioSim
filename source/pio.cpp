@@ -363,13 +363,44 @@ void PioSimulator::run_forced()
   }
 }
 
+uint64_t PioSimulator::next_event() const
+{
+  if (any_forced_ || has_new_inputs_.load(std::memory_order_acquire))
+  {
+    return shared_.cycle;
+  }
+  uint64_t next = std::numeric_limits<uint64_t>::max();
+  for (const auto &sm : sm_)
+  {
+    if (sm.active())
+    {
+      next = std::min(next, sm.due_cycle());
+    }
+  }
+  // Waiting state machines are woken up by the changes that are still in the synchronizers
+  for (const auto *queue : {&bypassed_, &synchronized_})
+  {
+    if (!queue->empty())
+    {
+      next = std::min(next, queue->front().cycle);
+    }
+  }
+  return std::max(next, shared_.cycle);
+}
+
 uint32_t PioSimulator::execute(uint32_t cycles)
 {
   const uint64_t start = shared_.cycle;
   const uint64_t target = start + cycles;
 
   executing_ = true;
+  pins_reported_ = false;
   run_forced();
+  if (stop_on_pins_ && pins_reported_)
+  {
+    executing_ = false;
+    return 0;
+  }
   take_input_changes(synchronizer_latency);
   if (!serve_streams(0))
   {
@@ -418,11 +449,13 @@ uint32_t PioSimulator::execute(uint32_t cycles)
         sm.step(target << 8);
       }
     }
-    if (const uint8_t moved = finish_cycle(); moved != 0 || irq_changed_)
+    const uint8_t moved = finish_cycle();
+    const bool stop = stop_on_pins_ && pins_reported_;
+    if (moved != 0 || irq_changed_ || stop)
     {
       ++shared_.cycle;
       const bool served = serve_streams(moved);
-      if (served && !irq_changed_ && (signals() & 3) == interrupt_lines)
+      if (served && !stop && !irq_changed_ && (signals() & 3) == interrupt_lines)
       {
         continue;
       }
@@ -551,6 +584,7 @@ void PioSimulator::report_pins()
   rose_ = 0;
   fell_ = 0;
   pins_skipped_ = false;
+  pins_reported_ = true;
   renode_drive_pins(id_, shared_.cycle, pad_out_, pad_enable_, rose, fell);
   // The pads follow in the next cycle, then the synchronizers
   take_input_changes(1 + synchronizer_latency);

@@ -9,11 +9,13 @@
 // Cycles without any activity are skipped. That must not be visible: a waiting state machine does not stop the others,
 // and pin changes are reported with the cycle in which they happen, however many cycles are executed at once.
 
+#include <algorithm>
 #include <array>
 #include <cstdint>
 #include <cstdio>
 #include <cstdlib>
 #include <initializer_list>
+#include <limits>
 #include <random>
 #include <vector>
 
@@ -377,6 +379,46 @@ int main()
   rose_pins = fell_pins = 0;
   execute(1000, 1000);
   expect(cycles.size() == 1 && (pads & 1) == pio_read_memory_ex(0, 0x03c) && rose_pins == 1 && fell_pins == 1, "unwatched pin is reported at the end");
+
+  // Blocks that read the pins of each other are executed in turns: one waits after a change, the other goes until the next event
+  pio_set_unwatched_pins_ex(0, 0, 0);
+  run_blink(1000);
+  pio_stop_on_pins_ex(0, 1);
+  pio_write_memory_ex(0, sm0_instr, 0xe081); // set pindirs, 1
+  uint32_t skipped = 0;
+  uint32_t stops = 0;
+  const uint64_t end = pio_cycle_ex(0) + 1000;
+  while (pio_cycle_ex(0) < end)
+  {
+    const uint64_t next = std::min(pio_next_event_ex(0), end);
+    const uint32_t quiet = static_cast<uint32_t>(next - pio_cycle_ex(0));
+    cycles.clear();
+    if (quiet != 0)
+    {
+      expect(pio_execute_ex(0, quiet) == quiet && cycles.empty(), "nothing happens before the next event");
+      skipped += quiet;
+    }
+    if (next < end)
+    {
+      cycles.clear();
+      pio_execute_ex(0, 1);
+      stops += static_cast<uint32_t>(cycles.size());
+    }
+  }
+  std::printf("turns: %u stops, %u cycles skipped\n", stops, skipped);
+  expect(stops >= 100 && stops <= 102 && skipped > 700, "only cycles with changes are executed");
+  for (int i = 0; i < 10; ++i)
+  {
+    cycles.clear();
+    pio_execute_ex(0, 1000);
+    expect(cycles.size() == 1 && pio_cycle_ex(0) == cycles.back() + 1, "a change of pins stops the execution");
+  }
+  pio_stop_on_pins_ex(0, 0);
+  pio_write_memory_ex(0, ctrl, 2);
+  execute(100, 100);
+  expect(pio_next_event_ex(0) == std::numeric_limits<uint64_t>::max(), "a waiting state machine has no event");
+  pio_set_inputs_ex(0, 0x100, 0x100);
+  expect(pio_next_event_ex(0) == pio_cycle_ex(0), "a change of the inputs is an event");
 
   pio_deinitialize_ex(0);
   if (failures == 0)

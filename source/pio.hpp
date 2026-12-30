@@ -41,7 +41,7 @@ public:
 
   // Returns the number of simulated cycles. It is lower than cycles when the FIFO levels or the interrupt lines changed,
   // so that the caller can serve DMA requests and interrupts in the right cycle and then continue. It may be 0 when a stream
-  // is too short to fill its FIFO
+  // is too short to fill its FIFO or when stop_on_pins is set
   uint32_t execute(uint32_t cycles);
 
   // Input pins after a change. May be called from any thread, also from the callback that reports a pin change
@@ -71,6 +71,16 @@ public:
   uint64_t cycle() const
   {
     return shared_.cycle;
+  }
+
+  // First cycle in which this block may do anything, provided that nothing changes from the outside. Another block that
+  // depends on its pins may be simulated up to this cycle without waiting for it. The maximum when all state machines wait
+  uint64_t next_event() const;
+
+  // Return from execute after the cycle in which pins were reported, for blocks connected with each other
+  void stop_on_pins(bool enable)
+  {
+    stop_on_pins_ = enable;
   }
 
   // Report also writes that do not change any pin
@@ -137,6 +147,8 @@ private:
   uint32_t fell_ = 0;
   bool executing_ = false;    // changes are skipped only then, the end of execute reports them
   bool pins_skipped_ = false;
+  bool stop_on_pins_ = false;
+  bool pins_reported_ = false; // since the start of the cycle
 
   // Changes that already reached the synchronizers, ordered by the cycle in which they become visible.
   // Pins with a bypassed synchronizer do not wait for the others

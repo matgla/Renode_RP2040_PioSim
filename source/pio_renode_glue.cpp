@@ -76,6 +76,16 @@ extern "C"
     return piosim::PioSimulator::get(id).cycle();
   }
 
+  uint64_t pio_next_event_ex(int id)
+  {
+    return piosim::PioSimulator::get(id).next_event();
+  }
+
+  void pio_stop_on_pins_ex(int id, uint32_t enable)
+  {
+    piosim::PioSimulator::get(id).stop_on_pins(enable != 0);
+  }
+
   void pio_report_all_writes_ex(int id, uint32_t enable)
   {
     piosim::PioSimulator::get(id).report_all_writes(enable != 0);
