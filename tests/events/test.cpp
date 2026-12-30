@@ -286,6 +286,41 @@ Transfers run_transfers(uint32_t seed, uint32_t streamed, uint32_t capacity, uin
   return result;
 }
 
+// Bit n is the level that the program reads n + 1 cycles after it has set the pin
+uint32_t own_pin_levels(uint32_t level, uint32_t bypass, uint32_t unwatched)
+{
+  uint32_t result = 0;
+  for (uint32_t distance = 1; distance <= 8; ++distance)
+  {
+    pio_reset_ex(0);
+    pio_set_unwatched_pins_ex(0, unwatched, 0);
+    uint32_t address = instr_mem0;
+    const auto add = [&address](uint32_t instruction) {
+      pio_write_memory_ex(0, address, instruction);
+      address += 4;
+    };
+    add(0xff00 | (level ^ 1)); // set pins, !level [31]
+    add(0xe000 | level);       // set pins, level
+    for (uint32_t i = 1; i < distance; ++i)
+    {
+      add(0xa042); // nop
+    }
+    add(0x4001);                           // in pins, 1
+    add(0x8020);                           // push block
+    add((address - instr_mem0) / 4);       // jmp to itself
+    pio_write_memory_ex(0, 0x0d0, 0);      // SHIFTCTRL, IN shifts left
+    pio_write_memory_ex(0, 0x038, bypass); // INPUT_SYNC_BYPASS
+    pio_write_memory_ex(0, sm0_pinctrl, 1u << 26);
+    pio_write_memory_ex(0, sm0_instr, 0xe081); // set pindirs, 1
+    pio_write_memory_ex(0, sm0_instr, 0);      // jmp 0
+    pio_write_memory_ex(0, ctrl, 1);
+    execute(100, 100);
+    result |= (pio_read_memory_ex(0, 0x020) & 1) << (distance - 1);
+  }
+  pio_set_unwatched_pins_ex(0, 0, 0);
+  return result;
+}
+
 } // namespace
 
 int main()
@@ -329,6 +364,19 @@ int main()
   pio_write_memory_ex(0, irq, 1);
   execute(10, 10);
   expect(cycles.size() == 1, "the instruction after the jump is executed");
+
+  // The values were measured on RP2350
+  for (const uint32_t unwatched : {0u, 1u})
+  {
+    expect(own_pin_levels(1, 0, unwatched) == 0xf8,
+           "a set pin is read after 4 cycles");
+    expect(own_pin_levels(0, 0, unwatched) == 0x07,
+           "a cleared pin is read after 4 cycles");
+    expect(own_pin_levels(1, 1, unwatched) == 0xfe,
+           "a set pin is read after 2 cycles without the synchronizer");
+    expect(own_pin_levels(0, 1, unwatched) == 0x01,
+           "a cleared pin is read after 2 cycles without the synchronizer");
+  }
 
   std::size_t reports = 0;
   std::size_t skipped_reports = 0;
