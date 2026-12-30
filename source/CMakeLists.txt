@@ -27,6 +27,7 @@ target_include_directories(piosim
 )
 
 if (MINGW)
-  # The runtime is linked statically (-static). Its functions must not be exported, a program with its own copy doesn't link then
-  target_link_options(piosim PRIVATE "-Wl,--exclude-libs,ALL")
+  # The runtime is linked statically (-static). Its functions must not be exported, a program with its own copy doesn't link then.
+  # ALL would exclude also this library, CMake passes its objects in an archive
+  target_link_options(piosim PRIVATE "-Wl,--exclude-libs,libgcc.a:libgcc_eh.a:libstdc++.a:libwinpthread.a:libpthread.a")
 endif ()
